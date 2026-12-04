@@ -22,8 +22,16 @@ XOR_KEY = CODE & 0xFF
 
 
 def jpeg_bytes(size: tuple[int, int] = (24, 16)) -> bytes:
-    from PIL import Image
+    """A real JPEG when Pillow is installed, otherwise bytes that carry the JPEG signature.
 
+    The base install has no Pillow. Decryption and format detection only look at
+    the signature, so the same tests cover both installs.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        body = bytes((index * 7 + size[0]) % 251 for index in range(max(600, size[0] * size[1])))
+        return b"\xff\xd8\xff\xe0" + body + b"\xff\xd9"
     buffer = io.BytesIO()
     Image.new("RGB", size, (200, 30, 30)).save(buffer, format="JPEG")
     return buffer.getvalue()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 import shutil
@@ -297,7 +298,8 @@ def test_torn_wal_tail_and_stale_salt_are_ignored(tmp_path):
     Path(str(source) + "-wal").write_bytes(bytes(wal))
     result = crypto.sync_databases(root, {}, out)
     assert result["failed"] == []
-    with sqlite3.connect(out / "message/message_0.db") as db:
+    # closing() matters on Windows: an open handle blocks the next snapshot replace.
+    with closing(sqlite3.connect(out / "message/message_0.db")) as db:
         assert db.execute("SELECT count(*) FROM t").fetchone() == (51,)
 
     stale = bytearray(wal)
@@ -307,6 +309,7 @@ def test_torn_wal_tail_and_stale_salt_are_ignored(tmp_path):
     stale[24:32] = _struct.pack(">II", *_wal_checksum(bytes(stale[:24]), "<" if stale[:4] == b"\x37\x7f\x06\x82" else ">"))
     Path(str(source) + "-wal").write_bytes(bytes(stale))
     result = crypto.sync_databases(root, {}, out, force=True)
+    assert result["failed"] == []
     assert result["wal_replayed"][0]["committed_frames"] == 0
-    with sqlite3.connect(out / "message/message_0.db") as db:
+    with closing(sqlite3.connect(out / "message/message_0.db")) as db:
         assert db.execute("SELECT count(*) FROM t").fetchone() == (1,)
