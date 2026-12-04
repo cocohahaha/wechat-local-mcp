@@ -37,6 +37,11 @@ def jpeg_bytes(size: tuple[int, int] = (24, 16)) -> bytes:
     return buffer.getvalue()
 
 
+def owner_only(path: Path) -> bool:
+    """Windows has no POSIX mode bits; there the profile directory's ACL does this job."""
+    return os.name == "nt" or stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def encode_v2(plain: bytes, aes_key: bytes = AES_KEY, xor_key: int = XOR_KEY, aes_size: int = 1024, xor_size: int = 64) -> bytes:
     aes_size = min(aes_size, len(plain))
     xor_size = min(xor_size, len(plain) - aes_size)
@@ -93,7 +98,7 @@ def test_resolves_verifies_and_caches_key(tmp_path):
     cache = tmp_path / "config" / "image_key.json"
     key = images.resolve_image_key(account, cache)
     assert (key.aes, key.xor, key.source) == (AES_KEY, XOR_KEY, "derived")
-    assert stat.S_IMODE(cache.stat().st_mode) == 0o600
+    assert owner_only(cache)
     # WeChat rotates the files that carry the code; the verified cache keeps working.
     (tmp_path / "Documents" / "ConfSDK" / "netbridge" / f"{CODE}.ini").unlink()
     again = images.resolve_image_key(account, cache)
@@ -158,7 +163,7 @@ def test_decode_images_newest_first_across_shards(tmp_path):
     first = result["items"][0]
     assert first["status"] == "ok" and first["variant"] == "full"
     assert Path(first["path"]).read_bytes() == plain
-    assert stat.S_IMODE(Path(first["path"]).stat().st_mode) == 0o600
+    assert owner_only(Path(first["path"]))
     assert result["items"][1]["status"] == "unavailable"
     again = extractor.decode_images(chat="图片好友", start_ts=None, end_ts=None, limit=1, offset=0)
     assert again["items"][0]["cached"] is True
