@@ -55,7 +55,7 @@ async def check_handshake(config: dict[str, Any], timeout: float = 20) -> dict[s
                     required = {"wechat_status", "wechat_sync", "wechat_read_chat"}
                     if not required.issubset(names):
                         raise RuntimeError("server is missing expected tools")
-                    return {"connected": True, "protocol_version": initialization.protocolVersion,
+                    return {"connected": True, "protocol_version": initialization.protocol_version,
                             "tool_count": len(names), "tested_from_unrelated_directory": True}
 
     try:

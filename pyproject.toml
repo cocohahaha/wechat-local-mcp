@@ -1,13 +1,13 @@
 [project]
 name = "wechat-local-mcp"
-version = "0.5.0"
+version = "0.6.0"
 description = "Read-only MCP server for a user's local WeChat chats on macOS and Windows"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
-  "mcp[cli]>=1.10.0,<2",
+  "mcp[cli]>=2.3.0,<3",
   "pycryptodome>=3.20.0",
   "zstandard>=0.23.0",
 ]

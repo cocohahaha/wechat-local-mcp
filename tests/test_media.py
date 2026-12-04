@@ -68,8 +68,8 @@ def make_media_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
         / month
         / "Message"
         / md5(username.encode()).hexdigest()
-        / "Thumb"
-        / f"1_{timestamp}_thumb.jpg"
+        / "Image"
+        / f"1_{timestamp}.jpg"
     )
     image.parent.mkdir(parents=True)
     image.write_bytes(b"\xff\xd8\xff" + b"fake-image-for-mocked-ocr" * 4)
@@ -179,8 +179,8 @@ def test_normal_chat_read_automatically_converts_media(
         lambda: extractor,
     )
 
-    read_result = wechat_read_chat("媒体测试", limit=10)
-    read_data = read_result.structuredContent
+    read_result = wechat_read_chat("媒体测试", limit=10, detail="full")
+    read_data = read_result.structured_content
     assert read_data["media_text"]["automatic"] is True
     assert read_data["media_text"]["converted"] == 2
     assert {
@@ -193,12 +193,18 @@ def test_normal_chat_read_automatically_converts_media(
     } == {"image_ocr", "voice_transcript"}
     assert all("original_content" in item for item in read_data["messages"])
 
+    compact = wechat_read_chat("媒体测试", limit=10).structured_content
+    assert [item["content"] for item in compact["messages"]] == ["图片里的项目排期", "明天确认报价"]
+    assert "original_content" not in compact["messages"][0]
+    assert compact["messages"][0]["media"]["status"] == "ok"
+    assert compact["has_more"] is False and compact["next_end_time"] is None
+
     search_result = wechat_search_messages(
         "确认报价",
         chats=["媒体测试"],
         limit=10,
     )
-    search_data = search_result.structuredContent
+    search_data = search_result.structured_content
     assert search_data["count"] == 1
     assert search_data["items"][0]["content"] == "明天确认报价"
     assert search_data["items"][0]["content_source"] == "voice_transcript"
@@ -322,3 +328,65 @@ def test_faster_whisper_backend_maps_mlx_default_for_windows(
     assert selected == ["small"]
     assert result["engine"] == "faster_whisper"
     assert result["text"] == "确认收到"
+
+
+def test_thumbnail_only_image_is_reported_not_read(tmp_path: Path, monkeypatch) -> None:
+    """A 200-pixel thumbnail has no legible text: say so instead of returning OCR noise."""
+    snapshot, account, cache = make_media_fixture(tmp_path)
+    full = next((account / "cache").rglob("1_*.jpg"))
+    thumb = full.parent.parent / "Thumb" / f"{full.stem}_thumb.jpg"
+    thumb.parent.mkdir()
+    full.rename(thumb)
+    calls = []
+    monkeypatch.setattr(
+        "wechat_local_mcp.media._ocr_image",
+        lambda path: calls.append(path) or {"text": "噪声", "engine": "t", "confidence": 0.1, "blocks": []},
+    )
+    extractor = MediaTextExtractor(snapshot=snapshot, account=account, cache=cache)
+    chat = extractor.store.resolve("媒体测试")
+    image = [m for m in extractor.store.read_chat("媒体测试")["messages"] if m["local_type"] == 3]
+
+    first = extractor.enrich_messages(image, default_chat=chat, language="zh", model="m")[0]
+    assert first["media"]["status"] == "thumbnail_only"
+    assert first["content"] == "[图片]" and calls == []
+
+    # Once WeChat has the picture itself, the next read uses it.
+    thumb.rename(full)
+    second = extractor.enrich_messages(image, default_chat=chat, language="zh", model="m")[0]
+    assert second["media"]["status"] == "ok" and second["content"] == "噪声"
+
+
+def test_stale_thumbnail_ocr_in_cache_is_ignored(tmp_path: Path, monkeypatch) -> None:
+    snapshot, account, cache = make_media_fixture(tmp_path)
+    mock_media_engines(monkeypatch)
+    extractor = MediaTextExtractor(snapshot=snapshot, account=account, cache=cache)
+    chat = extractor.store.resolve("媒体测试")
+    image = [m for m in extractor.store.read_chat("媒体测试")["messages"] if m["local_type"] == 3]
+    extractor.enrich_messages(image, default_chat=chat, language="zh", model="m")
+    record = next(cache.glob("*.json"))
+    import json
+    data = json.loads(record.read_text(encoding="utf-8"))
+    data["media_source"] = "/somewhere/abc_thumb.jpg"
+    data["derived_text"]["text"] = "缩略图上认出来的乱码"
+    record.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    again = extractor.enrich_messages(image, default_chat=chat, language="zh", model="m")[0]
+    assert again["content"] == "图片里的项目排期"
+    assert extractor.search(query="乱码", chat=None, media_types={"image"}, limit=5, offset=0)["count"] == 0
+
+
+def test_media_budget_leaves_slow_work_pending(tmp_path: Path, monkeypatch) -> None:
+    snapshot, account, cache = make_media_fixture(tmp_path)
+    mock_media_engines(monkeypatch)
+    extractor = MediaTextExtractor(snapshot=snapshot, account=account, cache=cache)
+    chat = extractor.store.resolve("媒体测试")
+    messages = extractor.store.read_chat("媒体测试")["messages"]
+    clock = iter([0.0, 100.0, 200.0, 300.0])
+    monkeypatch.setattr("wechat_local_mcp.media.time.monotonic", lambda: next(clock))
+
+    enriched = extractor.enrich_messages(messages, default_chat=chat, language="zh", model="m", budget_seconds=5)
+    assert [item["media"]["status"] for item in enriched] == ["pending", "pending"]
+    assert not list(cache.glob("*.json"))
+
+    done = extractor.enrich_messages(messages, default_chat=chat, language="zh", model="m")
+    assert [item["media"]["status"] for item in done] == ["ok", "ok"]

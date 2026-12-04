@@ -87,3 +87,21 @@ def test_salt_scan_reads_only_sixteen_bytes(tmp_path, monkeypatch):
     (tmp_path / "test.db").write_bytes(b"0123456789abcdef" + b"x" * 10000)
     monkeypatch.setattr(Path, "read_bytes", lambda _: (_ for _ in ()).throw(AssertionError("full file read")))
     assert module.salt_map(tmp_path) == {b"0123456789abcdef".hex(): "test.db"}
+
+
+def test_modern_clients_negotiate_without_falling_back(tmp_path):
+    """Clients that probe ``server/discover`` first must get an answer, not a validation warning."""
+    from mcp import Client, StdioServerParameters
+
+    config = setup.server_config()
+
+    async def run():
+        parameters = StdioServerParameters(command=config["command"], args=config["args"], cwd=str(tmp_path))
+        async with Client(parameters) as client:
+            listing = await client.list_tools()
+            return client.protocol_version, client.server_info.version, {tool.name for tool in listing.tools}
+
+    protocol, server_version, names = asyncio.run(asyncio.wait_for(run(), timeout=30))
+    assert protocol >= "2026-07-28"
+    assert server_version == setup.version("wechat-local-mcp")
+    assert {"wechat_collect", "wechat_export_media", "wechat_read_chat"} <= names

@@ -171,10 +171,10 @@ def test_view_images_tool_returns_image_content(tmp_path, monkeypatch):
     result = server.wechat_view_images(chat="图片好友", limit=1)
     kinds = [item.type for item in result.content]
     assert kinds == ["text", "text", "image"]
-    assert result.content[2].mimeType == "image/jpeg"
+    assert result.content[2].mime_type == "image/jpeg"
 
     exported = server.wechat_export_images(chat="图片好友", output_dir=str(tmp_path / "out"))
-    assert len(exported.structuredContent["exported"]) == 1
+    assert len(exported.structured_content["exported"]) == 1
     assert os.listdir(tmp_path / "out")[0].endswith(".jpg")
 
 

@@ -108,6 +108,8 @@ Windows 使用 `uv sync --locked --inexact --extra windows --python .venv\Script
 
 媒体依赖、模型与微信缓存可能很大，按需求安装。语音模型第一次使用可能联网下载；语音/图片内容在本机处理。普通读取结果交给云模型后仍受客户端隐私策略约束。不要将 `.db`、keys 文件、聊天导出、用户绝对路径或诊断输出提交到公共仓库。
 
+Gemini CLI / Antigravity 这类读 `settings.json` 的客户端，把向导输出的条目放进 `mcpServers`，并把 `timeout` 设到 60000 毫秒以上：第一次读取包含同步和媒体识别，可能需要十几秒。
+
 ## 6. Agent 的完成标准
 
 1. bootstrap 返回 `mcp.connected=true`；客户端也确认连接正常。

@@ -4,6 +4,8 @@ import hashlib
 import html
 import re
 import sqlite3
+import threading
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -45,10 +47,21 @@ def decode(value: Any, flag: Any = None) -> str:
     raw = bytes(value)
     if (raw.startswith(ZSTD_MAGIC) or flag == 4) and zstd:
         try:
-            raw = zstd.ZstdDecompressor().decompress(raw, max_output_size=2_000_000)
+            raw = _decompressor().decompress(raw, max_output_size=2_000_000)
         except Exception:
             return "[压缩消息解码失败]"
     return raw.decode("utf-8", "replace")
+
+
+_thread_state = threading.local()
+
+
+def _decompressor() -> Any:
+    """One decompressor per thread: building one per message dominates bulk scans."""
+    instance = getattr(_thread_state, "decompressor", None)
+    if instance is None:
+        instance = _thread_state.decompressor = zstd.ZstdDecompressor()
+    return instance
 
 
 def normalize(text: str) -> str:
@@ -99,23 +112,113 @@ def load_contacts(root: Path) -> tuple[dict[str, str], dict[str, str]]:
         with _connect(path) as con:
             if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact'").fetchone():
                 return contacts, aliases
-            cols = _columns(con, "contact")
-            selected = [c for c in ("username", "remark", "nick_name", "alias") if c in cols]
-            if "username" not in selected:
-                return contacts, aliases
-            for row in con.execute(f"SELECT {','.join(selected)} FROM contact"):
-                username = str(row["username"] or "")
-                if not username:
+            # ``stranger`` holds people met in groups; ``contact`` wins on conflicts.
+            for table in ("stranger", "contact"):
+                cols = _columns(con, table)
+                selected = [c for c in ("username", "remark", "nick_name", "alias") if c in cols]
+                if "username" not in selected:
                     continue
-                display = str(row["remark"] or "") if "remark" in selected else ""
-                display = display or (str(row["nick_name"] or "") if "nick_name" in selected else "") or username
-                contacts[username] = display
-                alias = str(row["alias"] or "") if "alias" in selected else ""
-                if alias:
-                    aliases[alias] = display
+                for row in con.execute(f"SELECT {','.join(selected)} FROM [{table}]"):
+                    username = str(row["username"] or "")
+                    if not username:
+                        continue
+                    display = str(row["remark"] or "") if "remark" in selected else ""
+                    display = display or (str(row["nick_name"] or "") if "nick_name" in selected else "") or username
+                    contacts[username] = display
+                    alias = str(row["alias"] or "") if "alias" in selected else ""
+                    if alias:
+                        aliases[username] = alias
     except sqlite3.Error:
         return {}, {}
     return contacts, aliases
+
+
+def _varint(raw: bytes, index: int) -> tuple[int | None, int]:
+    value = shift = 0
+    while index < len(raw) and shift < 64:
+        byte = raw[index]
+        index += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, index
+        shift += 7
+    return None, index
+
+
+def packed_strings(packed: Any, depth: int = 0) -> list[str]:
+    """Readable strings inside ``packed_info_data`` (a small protobuf message).
+
+    WeChat keeps the on-disk name of an attachment there: the 32-hex id of an
+    image or video, or the file name a document was saved under.
+    """
+    if not packed:
+        return []
+    raw = packed.encode("utf-8", "ignore") if isinstance(packed, str) else bytes(packed)
+    found: list[str] = []
+    index = 0
+    while index < len(raw):
+        tag, index = _varint(raw, index)
+        if tag is None:
+            break
+        wire = tag & 7
+        if wire == 0:
+            value, index = _varint(raw, index)
+            if value is None:
+                break
+        elif wire == 1:
+            index += 8
+        elif wire == 5:
+            index += 4
+        elif wire == 2:
+            length, index = _varint(raw, index)
+            if length is None or index + length > len(raw):
+                break
+            chunk = raw[index:index + length]
+            index += length
+            try:
+                text = chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                text = ""
+            if text and text.isprintable():
+                found.append(text)
+            elif chunk and depth < 3:
+                found.extend(packed_strings(chunk, depth + 1))
+        else:
+            break
+    return found
+
+
+def _video_details(content: str, packed: Any) -> dict[str, Any]:
+    root = _xml_root(content[content.find("<?xml"):] if "<?xml" in content else content)
+    node = root.find(".//videomsg") if root is not None else None
+    attributes = node.attrib if node is not None else {}
+    file_id = next(
+        (text for text in packed_strings(packed) if re.fullmatch(r"[0-9a-f]{32}", text)),
+        None,
+    ) or file_id_from_packed(packed)
+    return {
+        "kind": "video",
+        "file_id": file_id,
+        "md5": str(attributes.get("md5") or "").lower() or None,
+        "size_bytes": _safe_int(attributes.get("length")),
+        "duration_seconds": _safe_int(attributes.get("playlength")),
+    }
+
+
+def _file_details(content: str, packed: Any) -> dict[str, Any] | None:
+    root = _xml_root(content)
+    appmsg = root.find(".//appmsg") if root is not None else None
+    if appmsg is None:
+        return None
+    title = _node_text(appmsg, "title")
+    names = [text for text in packed_strings(packed) if text != title and "." in text]
+    return {
+        "name": title or None,
+        "saved_names": names,
+        "size_bytes": _safe_int(_node_text(appmsg, "appattach/totallen")),
+        "extension": _node_text(appmsg, "appattach/fileext") or None,
+        "md5": _node_text(appmsg, "md5").lower() or None,
+    }
 
 
 def _name_map(con: sqlite3.Connection) -> dict[int, str]:
@@ -343,7 +446,8 @@ def _format_content(local_type: Any, content: str) -> str:
         match = re.search(r'voicelength="(\d+)"', content)
         return f"[语音，约 {int(match.group(1)) / 1000:.1f} 秒]" if match else "[语音]"
     if base == 43:
-        return "[视频]"
+        match = re.search(r'playlength="(\d+)"', content)
+        return f"[视频，约 {int(match.group(1))} 秒]" if match and int(match.group(1)) else "[视频]"
     if base == 47:
         sticker = _sticker_details(content)
         label = str(sticker.get("label") or "").strip()
@@ -388,7 +492,27 @@ def _format_content(local_type: Any, content: str) -> str:
     return f"[{type_label(local_type)}] {normalize(content)}".strip()
 
 
-def _reply(content: str, local_type: Any, contacts: dict[str, str]) -> dict[str, str] | None:
+QUOTED_PLACEHOLDERS = {
+    3: "[图片]", 34: "[语音]", 42: "[名片]", 43: "[视频]", 47: "[表情包]",
+    48: "[位置]", 50: "[通话]",
+}
+
+
+def _quoted_text(quoted_type: int | None, quoted: str) -> str:
+    """Readable text of a quoted message instead of its raw XML payload."""
+    if quoted_type in QUOTED_PLACEHOLDERS:
+        return QUOTED_PLACEHOLDERS[quoted_type]
+    if "<appmsg" in quoted or "&lt;appmsg" in quoted:
+        unescaped = html.unescape(quoted)
+        root = _xml_root(unescaped)
+        title = _node_text(root, ".//appmsg/title", ".//appmsg/des") if root is not None else ""
+        if title:
+            return normalize(title)
+        return normalize(unescaped)
+    return normalize(quoted)
+
+
+def _reply(content: str, local_type: Any, contacts: dict[str, str]) -> dict[str, Any] | None:
     if split_type(local_type)[0] != 49 or "<refermsg>" not in content:
         return None
     try:
@@ -398,19 +522,27 @@ def _reply(content: str, local_type: Any, contacts: dict[str, str]) -> dict[str,
         display = (node.findtext("displayname") or "").strip()
         quoted = (node.findtext("content") or "").strip()
         from_user = (node.findtext("fromusr") or "").strip()
+        server_id = (node.findtext("svrid") or "").strip()
+        quoted_type = _safe_int((node.findtext("type") or "").strip())
     except Exception:
         display = (re.search(r"<displayname>(.*?)</displayname>", content, re.S) or ["", ""])[1].strip()
         quoted = (re.search(r"<content>(.*?)</content>", content, re.S) or ["", ""])[1].strip()
         from_user = (re.search(r"<fromusr>(.*?)</fromusr>", content, re.S) or ["", ""])[1].strip()
+        server_id = (re.search(r"<svrid>(\d+)</svrid>", content) or ["", ""])[1]
+        quoted_type = _safe_int((re.search(r"<refermsg>.*?<type>(\d+)</type>", content, re.S) or ["", ""])[1])
     display = display or contacts.get(from_user, from_user)
     if not display and not quoted:
         return None
-    if "<appmsg" in quoted or "&lt;appmsg" in quoted:
-        quoted = html.unescape(quoted)
-    return {"to_name": display, "quoted": normalize(quoted)[:500]}
+    result: dict[str, Any] = {"to_name": display, "quoted": _quoted_text(quoted_type, quoted)[:500]}
+    if server_id.isdigit() and int(server_id):
+        # A string: 64-bit ids lose precision in JSON clients that parse numbers as doubles.
+        result["server_id"] = server_id
+    if quoted_type:
+        result["quoted_type"] = quoted_type
+    return result
 
 
-def _row_message(row: sqlite3.Row, chat: dict[str, Any], contacts: dict[str, str], names: dict[int, str]) -> dict[str, Any]:
+def _row_message(row: sqlite3.Row, chat: dict[str, Any], contacts: dict[str, str], names: dict[int, str], self_username: str | None = None) -> dict[str, Any]:
     content = decode(row["message_content"], row["flag"]) or decode(row["compress_content"], row["flag"])
     sender_id = str(row["real_sender_id"] or "")
     sender_username = names.get(int(sender_id), "") if sender_id.isdigit() else ""
@@ -422,6 +554,8 @@ def _row_message(row: sqlite3.Row, chat: dict[str, Any], contacts: dict[str, str
             content = content[prefix_match.end():]
     if split_type(row["local_type"])[0] == 10000:
         sender = "系统"
+    elif self_username and sender_username == self_username:
+        sender = "我"
     elif chat.get("is_group", "@chatroom" in chat["username"]):
         sender = contacts.get(sender_username, sender_username) if sender_username else ""
         if sender.startswith("wxid_"):
@@ -450,16 +584,27 @@ def _row_message(row: sqlite3.Row, chat: dict[str, Any], contacts: dict[str, str
         else _app_message_details(content, row["local_type"])
         if base_type == 49 else None
     )
+    keys = row.keys()
+    server_id = row["server_id"] if "server_id" in keys else None
     result = {
-        "local_id": row["local_id"], "local_type": row["local_type"], "type": type_label(row["local_type"]),
+        "local_id": row["local_id"], "server_id": str(server_id) if server_id else None,
+        "local_type": row["local_type"], "type": type_label(row["local_type"]),
         "message_kind": _message_kind(row["local_type"], details),
         "sender": sender, "sender_username": sender_username, "timestamp": timestamp, "time": when,
         "content": _format_content(row["local_type"], content), "reply_to": _reply(content, row["local_type"], contacts),
         "mentions": mentions, "compressed": bool(row["flag"] == 4),
     }
+    if self_username and base_type != 10000:
+        result["from_me"] = sender_username == self_username
+    packed = row["packed_info_data"] if "packed_info_data" in keys else None
     if base_type == 3:
-        packed = row["packed_info_data"] if "packed_info_data" in row.keys() else None
         result["image"] = {"file_id": file_id_from_packed(packed)}
+    elif base_type == 43:
+        result["video"] = _video_details(content, packed)
+    elif base_type == 49 and details and details.get("kind") == "file":
+        file_details = _file_details(content, packed)
+        if file_details:
+            result["file"] = file_details
     if base_type == 47 and details:
         result["sticker"] = details
     elif base_type == 49 and details:
@@ -469,21 +614,133 @@ def _row_message(row: sqlite3.Row, chat: dict[str, Any], contacts: dict[str, str
     return result
 
 
+MEDIA_TYPE_NUMBERS = {"image": 3, "voice": 34, "sticker": 47, "video": 43, "file": 49}
+MEDIA_KINDS = {number: name for name, number in MEDIA_TYPE_NUMBERS.items()}
+_REQUIRED_COLUMNS = {"local_id", "local_type", "real_sender_id", "create_time", "message_content"}
+_OPTIONAL_COLUMNS = (
+    ("server_id", "server_id"), ("compress_content", "compress_content"),
+    ("WCDB_CT_message_content", "flag"), ("source", "source"),
+    ("packed_info_data", "packed_info_data"),
+)
+# Text this module writes around the stored payload when it formats a message.
+_SYNTHETIC_TEXT = (
+    "图片", "语音，约 ", " 秒", "视频，约 ", "表情包", "位置", "名片", "通话", "系统消息",
+    "转发的聊天记录", "…共 ", " 条", "引用回复", "链接/文件", "小程序", "type=",
+)
+_EMOJI_CHARACTERS = frozenset("".join(EMOJI.values()))
+
+
+def _select_list(columns: set[str]) -> list[str] | None:
+    if not _REQUIRED_COLUMNS.issubset(columns):
+        return None
+    return ["local_id", "local_type", "real_sender_id", "create_time", "message_content"] + [
+        (name if name == alias else f"{name} AS {alias}") if name in columns else f"NULL AS {alias}"
+        for name, alias in _OPTIONAL_COLUMNS
+    ]
+
+
+def search_prefilter(query: str) -> tuple[str, list[Any], bool] | None:
+    """A cheap test that can only over-match the formatted-content search.
+
+    Formatting a stored row (XML parsing) costs far more than scanning it, so
+    rows whose stored payload cannot contain the query are skipped: in SQL for
+    plain-text rows, and after decompression for zstd rows. The test must
+    never drop a row the full check would accept; when that cannot be
+    guaranteed for a query the function returns None and every row is checked.
+    Returns ``(sql_condition, parameters, applies_to_non_text_rows)``.
+    """
+    if not query or any(character in query for character in "&<>\"'[]\n"):
+        return None  # XML escaping, emoji shortcodes and line joins change these
+    for character in query:
+        if character in _EMOJI_CHARACTERS:
+            return None
+        if ord(character) > 127 and character.lower() != character.upper():
+            return None  # SQLite LIKE only folds ASCII case
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    condition = "typeof(message_content) != 'text' OR message_content LIKE ? ESCAPE '\\'"
+    folded = query.casefold()
+    synthetic = (
+        ":" in query
+        or re.fullmatch(r"[\d.\s]+", query) is not None
+        or any(folded in token.casefold() for token in _SYNTHETIC_TEXT)
+    )
+    if synthetic:
+        # Placeholders such as "[文件]" exist only after formatting: keep every non-text row.
+        condition += " OR (local_type & 4294967295) != 1"
+    return condition, [f"%{escaped}%"], not synthetic
+
+
 class ChatStore:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, self_username: str | None = None):
         self.root = root.expanduser().resolve()
+        self.self_username = self_username or None
         self.contacts, self.aliases = load_contacts(self.root)
+        self._shard_index: list[tuple[Path, dict[str, str]]] | None = None
+        self._directory: dict[str, str] | None = None
+        self._column_cache: dict[tuple[Path, str], list[str] | None] = {}
 
     def ready(self) -> bool:
         return (self.root / "contact/contact.db").exists() and bool(_tables(self.root))
 
+    def _shards(self) -> list[tuple[Path, dict[str, str]]]:
+        """Message databases with the chat each ``Msg_<md5>`` table belongs to.
+
+        Chats missing from the contact table (groups the account has left,
+        some enterprise contacts) are recovered from each database's Name2Id.
+        """
+        if self._shard_index is None:
+            known = {table_for(username): username for username in self.contacts}
+            index: list[tuple[Path, dict[str, str]]] = []
+            for path in _tables(self.root):
+                mapping: dict[str, str] = {}
+                try:
+                    with closing(_connect(path)) as con:
+                        tables = {
+                            str(row[0]) for row in con.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
+                            )
+                        }
+                        mapping = {table: known[table] for table in tables if table in known}
+                        unknown = tables - mapping.keys()
+                        if unknown:
+                            for username in _name_map(con).values():
+                                table = table_for(username) if username else ""
+                                if table in unknown:
+                                    mapping[table] = username
+                except sqlite3.Error:
+                    mapping = {}
+                index.append((path, mapping))
+            self._shard_index = index
+        return self._shard_index
+
+    @property
+    def directory(self) -> dict[str, str]:
+        """Every readable chat: contacts plus chats that only exist as message tables."""
+        if self._directory is None:
+            directory = dict(self.contacts)
+            for _, mapping in self._shards():
+                for username in mapping.values():
+                    directory.setdefault(username, username)
+            self._directory = directory
+        return self._directory
+
+    def describe(self, username: str) -> dict[str, Any]:
+        chat: dict[str, Any] = {
+            "username": username,
+            "display_name": self.directory.get(username, username),
+            "kind": "group" if "@chatroom" in username else "contact",
+        }
+        if username not in self.contacts:
+            chat["in_contacts"] = False
+        return chat
+
     def list_chats(self, query: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
         q = query.casefold().strip()
         rows = []
-        for username, display in self.contacts.items():
+        for username, display in self.directory.items():
             if q and q not in " ".join((username, display, self.aliases.get(username, ""))).casefold():
                 continue
-            rows.append({"username": username, "display_name": display, "kind": "group" if "@chatroom" in username else "contact"})
+            rows.append(self.describe(username))
         rows.sort(key=lambda x: (x["kind"] != "group", x["display_name"].casefold()))
         total = len(rows)
         page = rows[offset:offset + limit]
@@ -491,125 +748,195 @@ class ChatStore:
 
     def resolve(self, chat: str) -> dict[str, Any]:
         target = chat.casefold().strip()
+        if not target:
+            raise ValueError("chat must not be empty")
+        if chat.strip() in self.directory:
+            return self.describe(chat.strip())
         exact = [
-            {"username": u, "display_name": d, "kind": "group" if "@chatroom" in u else "contact"}
-            for u, d in self.contacts.items() if u.casefold() == target or d.casefold() == target
+            username for username, display in self.directory.items()
+            if username.casefold() == target or display.casefold() == target
+            or self.aliases.get(username, "").casefold() == target
         ]
         if len(exact) == 1:
-            return exact[0]
+            return self.describe(exact[0])
         if len(exact) > 1:
-            raise ValueError(f"chat name is ambiguous; choose one of: {', '.join(x['username'] for x in exact[:10])}")
+            listed = "; ".join(f"{self.directory[u]} [{u}]" for u in exact[:10])
+            raise ValueError(f"chat name is ambiguous; pass one of these usernames: {listed}")
         partial = self.list_chats(chat, limit=10)["items"]
         if not partial:
             raise ValueError(f"chat not found: {chat}")
         if len(partial) == 1:
             return partial[0]
-        raise ValueError("chat name is ambiguous; candidates: " + ", ".join(x["display_name"] for x in partial))
+        listed = "; ".join(f"{x['display_name']} [{x['username']}]" for x in partial)
+        raise ValueError(f"chat name is ambiguous; candidates: {listed}")
 
-    def _iter_rows(
+    def _rows(
         self,
-        username: str,
+        usernames: Iterable[str] | None,
         start_ts: int | None,
         end_ts: int | None,
         *,
-        newest_first: bool = False,
-    ) -> Iterable[tuple[sqlite3.Row, dict[str, Any], dict[int, str]]]:
-        target = table_for(username)
-        chat = {"username": username, "display_name": self.contacts.get(username, username), "is_group": "@chatroom" in username}
-        for path in _tables(self.root):
-            try:
-                with _connect(path) as con:
-                    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (target,)).fetchone():
-                        continue
-                    cols = _columns(con, target)
-                    required = {"local_id", "local_type", "real_sender_id", "create_time", "message_content"}
-                    if not required.issubset(cols):
-                        continue
-                    selected = ["local_id", "local_type", "real_sender_id", "create_time", "message_content", "compress_content" if "compress_content" in cols else "NULL AS compress_content", "WCDB_CT_message_content AS flag" if "WCDB_CT_message_content" in cols else "NULL AS flag", "source" if "source" in cols else "NULL AS source", "packed_info_data" if "packed_info_data" in cols else "NULL AS packed_info_data"]
-                    where, params = [], []
-                    if start_ts is not None:
-                        where.append("create_time >= ?"); params.append(start_ts)
-                    if end_ts is not None:
-                        where.append("create_time <= ?"); params.append(end_ts)
-                    sql = f"SELECT {', '.join(selected)} FROM [{target}]" + ((" WHERE " + " AND ".join(where)) if where else "")
-                    if newest_first:
-                        sql += " ORDER BY create_time DESC, local_id DESC"
-                    names = _name_map(con)
-                    for row in con.execute(sql, params):
-                        yield row, chat, names
-            except sqlite3.Error:
-                continue
-
-    def _iter_many_rows(
-        self,
-        usernames: Iterable[str],
-        start_ts: int | None,
-        end_ts: int | None,
-        *,
+        order: str | None = None,
         per_chat_limit: int | None = None,
-        newest_first: bool = False,
+        where: str = "",
+        params: Iterable[Any] = (),
     ) -> Iterable[tuple[sqlite3.Row, dict[str, Any], dict[int, str]]]:
-        table_users = {table_for(username): username for username in usernames}
-        if not table_users:
+        """Stored rows of the given chats (all chats when ``usernames`` is None)."""
+        wanted = None if usernames is None else set(usernames)
+        if wanted is not None and not wanted:
             return
-        for path in _tables(self.root):
+        if per_chat_limit is not None and order is None:
+            order = "desc"
+        extra = list(params)
+        for path, mapping in self._shards():
+            targets = sorted(
+                (table, username) for table, username in mapping.items()
+                if wanted is None or username in wanted
+            )
+            if not targets:
+                continue
             try:
-                with _connect(path) as con:
-                    available = {
-                        str(row[0])
-                        for row in con.execute(
-                            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
-                        )
-                    }
-                    names = _name_map(con)
-                    for target in sorted(available.intersection(table_users)):
-                        username = table_users[target]
-                        cols = _columns(con, target)
-                        required = {"local_id", "local_type", "real_sender_id", "create_time", "message_content"}
-                        if not required.issubset(cols):
+                with closing(_connect(path)) as con:
+                    names: dict[int, str] | None = None
+                    for table, username in targets:
+                        key = (path, table)
+                        if key not in self._column_cache:
+                            self._column_cache[key] = _select_list(_columns(con, table))
+                        selected = self._column_cache[key]
+                        if selected is None:
                             continue
-                        selected = [
-                            "local_id",
-                            "local_type",
-                            "real_sender_id",
-                            "create_time",
-                            "message_content",
-                            "compress_content" if "compress_content" in cols else "NULL AS compress_content",
-                            "WCDB_CT_message_content AS flag" if "WCDB_CT_message_content" in cols else "NULL AS flag",
-                            "source" if "source" in cols else "NULL AS source",
-                            "packed_info_data" if "packed_info_data" in cols else "NULL AS packed_info_data",
-                        ]
-                        where, params = [], []
+                        clauses: list[str] = []
+                        values: list[Any] = []
                         if start_ts is not None:
-                            where.append("create_time >= ?")
-                            params.append(start_ts)
+                            clauses.append("create_time >= ?")
+                            values.append(start_ts)
                         if end_ts is not None:
-                            where.append("create_time <= ?")
-                            params.append(end_ts)
-                        sql = f"SELECT {', '.join(selected)} FROM [{target}]"
+                            clauses.append("create_time <= ?")
+                            values.append(end_ts)
                         if where:
-                            sql += " WHERE " + " AND ".join(where)
-                        if newest_first:
+                            clauses.append(f"({where})")
+                            values.extend(extra)
+                        sql = f"SELECT {', '.join(selected)} FROM [{table}]"
+                        if clauses:
+                            sql += " WHERE " + " AND ".join(clauses)
+                        if order == "desc":
                             sql += " ORDER BY create_time DESC, local_id DESC"
+                        elif order == "asc":
+                            sql += " ORDER BY create_time ASC, local_id ASC"
                         if per_chat_limit is not None:
                             sql += " LIMIT ?"
-                            params.append(per_chat_limit)
-                        chat = {
-                            "username": username,
-                            "display_name": self.contacts.get(username, username),
-                            "kind": "group" if "@chatroom" in username else "contact",
-                            "is_group": "@chatroom" in username,
-                        }
-                        for row in con.execute(sql, params):
+                            values.append(per_chat_limit)
+                        try:
+                            cursor = con.execute(sql, values)
+                        except sqlite3.Error:
+                            continue  # e.g. an older table layout without the filtered column
+                        if names is None:
+                            names = _name_map(con)
+                        chat = self.describe(username) | {"is_group": "@chatroom" in username}
+                        for row in cursor:
                             yield row, chat, names
             except sqlite3.Error:
                 continue
 
+    def _iter_rows(
+        self, username: str, start_ts: int | None, end_ts: int | None, *, newest_first: bool = False,
+    ) -> Iterable[tuple[sqlite3.Row, dict[str, Any], dict[int, str]]]:
+        """Rows of one chat. Kept for scripts written against earlier versions."""
+        return self._rows([username], start_ts, end_ts, order="desc" if newest_first else None)
+
+    def _iter_many_rows(
+        self, usernames: Iterable[str], start_ts: int | None, end_ts: int | None, *,
+        per_chat_limit: int | None = None, newest_first: bool = False,
+    ) -> Iterable[tuple[sqlite3.Row, dict[str, Any], dict[int, str]]]:
+        """Rows of several chats. Kept for scripts written against earlier versions."""
+        return self._rows(
+            usernames, start_ts, end_ts,
+            order="desc" if newest_first else None, per_chat_limit=per_chat_limit,
+        )
+
+    def _message(self, found: tuple[sqlite3.Row, dict[str, Any], dict[int, str]], with_chat: bool = False) -> dict[str, Any]:
+        row, chat, names = found
+        item = _row_message(row, chat, self.contacts, names, self.self_username)
+        if with_chat:
+            item["chat"] = {key: chat[key] for key in ("username", "display_name", "kind")}
+        return item
+
+    @staticmethod
+    def _position(found: tuple[sqlite3.Row, dict[str, Any], dict[int, str]]) -> tuple[int, int]:
+        return int(found[0]["create_time"] or 0), int(found[0]["local_id"] or 0)
+
+    def count(self, username: str, start_ts: int | None = None, end_ts: int | None = None) -> int:
+        clauses, values = [], []
+        if start_ts is not None:
+            clauses.append("create_time >= ?")
+            values.append(start_ts)
+        if end_ts is not None:
+            clauses.append("create_time <= ?")
+            values.append(end_ts)
+        suffix = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        table, total = table_for(username), 0
+        for path, mapping in self._shards():
+            if table not in mapping:
+                continue
+            try:
+                with closing(_connect(path)) as con:
+                    total += int(con.execute(f"SELECT count(*) FROM [{table}]{suffix}", values).fetchone()[0])
+            except sqlite3.Error:
+                continue
+        return total
+
     def read_chat(self, chat: str, start_ts: int | None = None, end_ts: int | None = None, limit: int = 200) -> dict[str, Any]:
+        """The newest ``limit`` messages of the range, oldest first."""
         resolved = self.resolve(chat)
-        messages = [_row_message(row, resolved, self.contacts, names) for row, _, names in self._iter_rows(resolved["username"], start_ts, end_ts)]
-        messages.sort(key=lambda x: (x["timestamp"], str(x["local_id"])))
-        return {"chat": resolved, "count": len(messages[-limit:]), "messages": messages[-limit:]}
+        rows = list(self._rows([resolved["username"]], start_ts, end_ts, per_chat_limit=limit + 1))
+        rows.sort(key=self._position)
+        page = rows[-limit:]
+        messages = [self._message(found) for found in page]
+        return {
+            "chat": resolved, "count": len(messages),
+            "total": self.count(resolved["username"], start_ts, end_ts),
+            "has_more": len(rows) > limit,
+            # Timestamp of the message just before this page, for paging further back.
+            "older_timestamp": self._position(rows[-limit - 1])[0] if len(rows) > limit else None,
+            "messages": messages,
+        }
+
+    def find_by_server_id(self, username: str, server_id: Any) -> dict[str, Any] | None:
+        """The message a quote points at; ``refermsg.svrid`` is its server id."""
+        try:
+            value = int(server_id)
+        except (TypeError, ValueError):
+            return None
+        if not value:
+            return None
+        for found in self._rows([username], None, None, where="server_id = ?", params=(value,), per_chat_limit=1):
+            return self._message(found)
+        return None
+
+    def context(self, username: str, timestamp: int, local_id: int, before: int = 5, after: int = 0) -> dict[str, list[dict[str, Any]]]:
+        """Messages just before and after one message of a chat."""
+        anchor = (int(timestamp), int(local_id))
+        earlier: list[Any] = []
+        later: list[Any] = []
+        if before > 0:
+            # Messages sharing the anchor's second may sort either side of it.
+            earlier = [
+                found for found in self._rows([username], None, anchor[0], per_chat_limit=before + 20)
+                if self._position(found) < anchor
+            ]
+            earlier.sort(key=self._position)
+            earlier = earlier[-before:]
+        if after > 0:
+            later = [
+                found for found in self._rows([username], anchor[0], None, order="asc", per_chat_limit=after + 20)
+                if self._position(found) > anchor
+            ]
+            later.sort(key=self._position)
+            later = later[:after]
+        return {
+            "before": [self._message(found) for found in earlier],
+            "after": [self._message(found) for found in later],
+        }
 
     def media_messages(
         self,
@@ -621,25 +948,24 @@ class ChatStore:
         offset: int = 0,
         sender: str | None = None,
     ) -> dict[str, Any]:
-        """List image, voice, and sticker messages, newest first across all DB shards."""
+        """List image, voice, sticker, video and file messages, newest first across all DB shards."""
 
-        type_numbers = {
-            "image": 3,
-            "voice": 34,
-            "sticker": 47,
-        }
-        allowed = {type_numbers[name] for name in media_types}
+        unknown = set(media_types) - MEDIA_TYPE_NUMBERS.keys()
+        if unknown:
+            raise ValueError(f"unknown media type: {', '.join(sorted(unknown))}")
+        numbers = sorted(MEDIA_TYPE_NUMBERS[name] for name in media_types)
         resolved = self.resolve(chat)
         sender_key = (sender or "").casefold().strip()
         matches: list[dict[str, Any]] = []
-        for row, _, names in self._iter_rows(resolved["username"], start_ts, end_ts):
-            base_type, _ = split_type(row["local_type"])
-            if base_type not in allowed:
-                continue
-            item = _row_message(row, resolved, self.contacts, names)
+        where = f"(local_type & 4294967295) IN ({', '.join(str(number) for number in numbers)})"
+        for found in self._rows([resolved["username"]], start_ts, end_ts, where=where):
+            base_type, _ = split_type(found[0]["local_type"])
+            item = self._message(found)
+            if base_type == 49 and "file" not in item:
+                continue  # links, quotes and other app messages share type 49
             if sender_key and sender_key not in f"{item['sender']} {item['sender_username']}".casefold():
                 continue
-            item["media_kind"] = {3: "image", 34: "voice", 47: "sticker"}[base_type]
+            item["media_kind"] = MEDIA_KINDS[base_type]
             matches.append(item)
         matches.sort(key=lambda item: (item["timestamp"], int(item["local_id"] or 0)), reverse=True)
         total = len(matches)
@@ -659,17 +985,31 @@ class ChatStore:
             ),
         }
 
-    def search(self, query: str, chats: list[str] | None = None, start_ts: int | None = None, end_ts: int | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    def search(
+        self, query: str, chats: list[str] | None = None, start_ts: int | None = None,
+        end_ts: int | None = None, limit: int = 50, offset: int = 0, sender: str | None = None,
+    ) -> dict[str, Any]:
         if not query.strip():
             raise ValueError("query must not be empty")
-        usernames = [self.resolve(x)["username"] for x in chats] if chats else list(self.contacts)
+        usernames = [self.resolve(x)["username"] for x in chats] if chats else None
         q = query.casefold()
+        sender_key = (sender or "").casefold().strip()
+        prefilter = search_prefilter(query)
+        where, params, every_row = prefilter if prefilter else ("", [], False)
         matches = []
-        for row, resolved, names in self._iter_many_rows(usernames, start_ts, end_ts):
-            item = _row_message(row, resolved, self.contacts, names)
-            if q in item["content"].casefold():
-                matches.append(item | {"chat": {k: resolved[k] for k in ("username", "display_name", "kind")}})
-        matches.sort(key=lambda x: (x["timestamp"], str(x["local_id"])), reverse=True)
+        for found in self._rows(usernames, start_ts, end_ts, where=where, params=params):
+            row = found[0]
+            if prefilter and (every_row or split_type(row["local_type"])[0] == 1):
+                stored = decode(row["message_content"], row["flag"]) or decode(row["compress_content"], row["flag"])
+                if q not in stored.casefold():
+                    continue
+            item = self._message(found, with_chat=True)
+            if q not in item["content"].casefold():
+                continue
+            if sender_key and sender_key not in f"{item['sender']} {item['sender_username']}".casefold():
+                continue
+            matches.append(item)
+        matches.sort(key=lambda x: (x["timestamp"], int(x["local_id"] or 0)), reverse=True)
         total = len(matches)
         page = matches[offset:offset + limit]
         return {"query": query, "total": total, "count": len(page), "offset": offset, "items": page, "has_more": offset + len(page) < total, "next_offset": offset + len(page) if offset + len(page) < total else None}
@@ -680,14 +1020,34 @@ class ChatStore:
         since = now - days * 86400
         terms = re.compile(r"待办|todo|行动项|请|需要|记得|跟进|截止|明天|下周|确认|发送|回复|安排|完成|提交|deadline|follow up|please|need to|action", re.I)
         candidates: list[dict[str, Any]] = []
-        usernames = [self.resolve(x)["username"] for x in chats] if chats else list(self.contacts)
-        for row, resolved, names in self._iter_many_rows(usernames, since, None):
-            item = _row_message(row, resolved, self.contacts, names)
+        usernames = [self.resolve(x)["username"] for x in chats] if chats else None
+        for found in self._rows(usernames, since, None):
+            item = self._message(found, with_chat=True)
             if item["content"] and terms.search(item["content"]) and not item["content"].startswith("["):
                 score = len(terms.findall(item["content"])) + (2 if re.search(r"待办|todo|截止|deadline|行动项", item["content"], re.I) else 0)
-                candidates.append(item | {"chat": {k: resolved[k] for k in ("username", "display_name", "kind")}, "todo_score": score})
+                candidates.append(item | {"todo_score": score})
         candidates.sort(key=lambda x: (x["todo_score"], x["timestamp"]), reverse=True)
         return {"days": days, "count": min(len(candidates), limit), "items": candidates[:limit], "heuristic": True}
+
+    def latest_by_chat(self, kind: str = "all") -> dict[str, int]:
+        """Timestamp of the newest message of every chat that has messages."""
+        latest: dict[str, int] = {}
+        for path, mapping in self._shards():
+            try:
+                with closing(_connect(path)) as con:
+                    for table, username in mapping.items():
+                        is_group = "@chatroom" in username
+                        if (kind == "group" and not is_group) or (kind == "contact" and is_group):
+                            continue
+                        try:
+                            newest = con.execute(f"SELECT MAX(create_time) FROM [{table}]").fetchone()[0]
+                        except sqlite3.Error:
+                            continue
+                        if newest is not None and int(newest) > latest.get(username, -1):
+                            latest[username] = int(newest)
+            except sqlite3.Error:
+                continue
+        return latest
 
     def recent_chats(self, limit: int = 50, offset: int = 0, kind: str = "all") -> dict[str, Any]:
         """Chats ordered by their latest message, newest first.
@@ -695,49 +1055,19 @@ class ChatStore:
         Only the newest timestamp of every chat is read to build the order; the
         last message itself is decoded for the returned page alone.
         """
-        table_users = {table_for(username): username for username in self.contacts}
-        latest: dict[str, int] = {}
-        for path in _tables(self.root):
-            try:
-                with _connect(path) as con:
-                    names = [
-                        str(row[0])
-                        for row in con.execute(
-                            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
-                        )
-                    ]
-                    for name in names:
-                        username = table_users.get(name)
-                        if username is None:
-                            continue
-                        is_group = "@chatroom" in username
-                        if (kind == "group" and not is_group) or (kind == "contact" and is_group):
-                            continue
-                        try:
-                            newest = con.execute(f"SELECT MAX(create_time) FROM [{name}]").fetchone()[0]
-                        except sqlite3.Error:
-                            continue
-                        if newest is not None and int(newest) > latest.get(username, -1):
-                            latest[username] = int(newest)
-            except sqlite3.Error:
-                continue
-        order = sorted(latest.items(), key=lambda pair: (-pair[1], pair[0]))
+        order = sorted(self.latest_by_chat(kind).items(), key=lambda pair: (-pair[1], pair[0]))
         total = len(order)
         items = []
         for username, newest in order[offset:offset + limit]:
-            item: dict[str, Any] = {
-                "username": username,
-                "display_name": self.contacts.get(username, username),
-                "kind": "group" if "@chatroom" in username else "contact",
+            item: dict[str, Any] = self.describe(username) | {
                 "last_timestamp": newest,
                 "last_time": datetime.fromtimestamp(newest).strftime("%Y-%m-%d %H:%M:%S"),
                 "last_sender": "",
                 "last_message": "",
             }
-            rows = list(self._iter_many_rows([username], None, None, per_chat_limit=1, newest_first=True))
+            rows = list(self._rows([username], None, None, per_chat_limit=1))
             if rows:
-                row, chat, name_map = max(rows, key=lambda found: (found[0]["create_time"], found[0]["local_id"]))
-                message = _row_message(row, chat, self.contacts, name_map)
+                message = self._message(max(rows, key=self._position))
                 text = " ".join(str(message["content"] or "").split())
                 item["last_sender"] = message["sender"]
                 item["last_message"] = text if len(text) <= 120 else text[:120] + "…"
@@ -747,16 +1077,15 @@ class ChatStore:
                 "has_more": end < total, "next_offset": end if end < total else None}
 
     def recent(self, chats: list[str] | None = None, limit: int = 50) -> dict[str, Any]:
-        usernames = [self.resolve(x)["username"] for x in chats] if chats else list(self.contacts)
-        items = []
-        for row, resolved, names in self._iter_many_rows(
-            usernames,
-            None,
-            None,
-            per_chat_limit=limit,
-            newest_first=True,
-        ):
-            item = _row_message(row, resolved, self.contacts, names)
-            items.append(item | {"chat": {k: resolved[k] for k in ("username", "display_name", "kind")}})
-        items.sort(key=lambda item: (item["timestamp"], str(item["local_id"])), reverse=True)
+        if chats:
+            usernames = [self.resolve(x)["username"] for x in chats]
+        else:
+            # The newest ``limit`` messages can only come from the ``limit`` most recently active chats.
+            order = sorted(self.latest_by_chat().items(), key=lambda pair: (-pair[1], pair[0]))
+            usernames = [username for username, _ in order[:limit]]
+        items = [
+            self._message(found, with_chat=True)
+            for found in self._rows(usernames, None, None, per_chat_limit=limit)
+        ]
+        items.sort(key=lambda item: (item["timestamp"], int(item["local_id"] or 0)), reverse=True)
         return {"count": min(limit, len(items)), "items": items[:limit]}

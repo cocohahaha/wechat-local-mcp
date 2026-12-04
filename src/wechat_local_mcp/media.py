@@ -13,17 +13,36 @@ import os
 import platform
 from pathlib import Path
 import sqlite3
+import re
 import sys
 import tempfile
+import time
 from typing import Any, Iterator
 import wave
 
+from .attachments import copy_into, locate_file, locate_video
 from .config import account_dir, container_dir, decrypted_dir, image_key_file, media_image_dir, media_text_dir
 from .images import ImageDecoder
 from .store import ChatStore, split_type, table_for
 
 
 VOICE_SAMPLE_RATE = 24_000
+THUMBNAIL_ONLY = (
+    "本机只有这张图片的缩略图（约 200 像素），里面的文字认不出来；"
+    "在电脑微信里点开这张图片后再读。"
+)
+VOICE_NOT_DOWNLOADED = "这条语音还没有下载到本机；在电脑微信里点开播放一次后再读。"
+PENDING = "这次调用的媒体识别时间已用完；再调用一次会继续，已识别的结果有缓存。"
+
+
+class NotDownloaded(RuntimeError):
+    """The attachment exists on WeChat's servers but not on this computer."""
+
+
+def is_thumbnail_source(source: Any) -> bool:
+    """Whether a recorded media source was a thumbnail rather than the picture."""
+    stem = Path(str(source or "")).stem.casefold()
+    return stem.endswith(("_thumb", "_t")) or "thumb" in stem
 
 
 def _has_module(name: str) -> bool:
@@ -484,8 +503,14 @@ class MediaTextExtractor:
         language: str,
         model: str,
         refresh: bool,
-    ) -> dict[str, Any]:
-        """Return one cached or newly derived media-text result."""
+        cache_only: bool = False,
+    ) -> dict[str, Any] | None:
+        """Return one cached or newly derived media-text result.
+
+        With ``cache_only`` nothing slow runs: the result is a cached one, a
+        cheap "not on this computer" answer, or None when OCR or speech
+        recognition would be needed.
+        """
 
         local_id = int(message["local_id"])
         timestamp = int(message["timestamp"])
@@ -513,6 +538,8 @@ class MediaTextExtractor:
         )
         cache_path = self.cache / f"{key}.json"
         cached = None if refresh else _safe_json(cache_path)
+        if cached is not None and kind == "image" and is_thumbnail_source(cached.get("media_source")):
+            cached = None  # text read off a thumbnail is noise; the full image may exist by now
         if cached is not None:
             return cached | {"cached": True}
 
@@ -530,27 +557,24 @@ class MediaTextExtractor:
             if kind == "image":
                 if self.account is None:
                     raise RuntimeError("未找到本机微信账号缓存目录。")
-                candidates = []
-                decode_error = None
-                try:
-                    decoded = self.images.decode(
-                        username,
-                        timestamp,
-                        (message.get("image") or {}).get("file_id"),
-                    )
-                    candidates.append(Path(decoded["path"]))
-                except RuntimeError as exc:
-                    decode_error = exc
-                candidates.extend(_image_candidates(
-                    self.account,
-                    username,
-                    local_id,
-                    timestamp,
-                ))
+                candidates, thumbnails, variant, decode_error = self._image_files(
+                    username, message
+                )
+                if not candidates and thumbnails:
+                    return base | {
+                        "status": "thumbnail_only",
+                        "error": THUMBNAIL_ONLY,
+                        "media_source": str(thumbnails[0]),
+                        "image_variant": "thumb",
+                        "derived_text": None,
+                        "cached": False,
+                    }
                 if not candidates:
-                    raise RuntimeError(
-                        f"本地没有该图片缓存：{decode_error or '请在微信中打开一次原图后重试。'}"
+                    raise NotDownloaded(
+                        f"本机没有这张图片：{decode_error or '在电脑微信里点开这张图片后再读。'}"
                     )
+                if cache_only:
+                    return None
                 derived = None
                 selected = None
                 last_error = None
@@ -568,6 +592,7 @@ class MediaTextExtractor:
                 result = base | {
                     "status": "ok",
                     "media_source": str(selected),
+                    "image_variant": variant if variant and selected == candidates[0] else "cache",
                     "derived_text": derived,
                 }
             elif kind == "voice":
@@ -578,7 +603,9 @@ class MediaTextExtractor:
                     timestamp,
                 )
                 if not voice_data:
-                    raise RuntimeError("明文快照中没有找到该语音数据。")
+                    raise NotDownloaded(VOICE_NOT_DOWNLOADED)
+                if cache_only:
+                    return None
                 derived = _transcribe_voice(
                     voice_data,
                     language=language,
@@ -610,9 +637,12 @@ class MediaTextExtractor:
                 ocr_text = str((ocr or {}).get("text") or "").strip()
                 parts = list(dict.fromkeys(part for part in (label, ocr_text) if part))
                 if not parts:
-                    raise RuntimeError(
-                        "本地表情说明为空，且没有找到可直接识别的明文表情缓存。"
-                    )
+                    # Most stickers simply carry no caption; that is not a failure.
+                    return base | {
+                        "status": "no_caption",
+                        "derived_text": None,
+                        "cached": False,
+                    }
                 sources = []
                 if xml_label:
                     sources.append("message_metadata")
@@ -639,11 +669,52 @@ class MediaTextExtractor:
             return result | {"cached": False}
         except Exception as exc:
             return base | {
-                "status": "unavailable",
+                "status": "not_downloaded" if isinstance(exc, NotDownloaded) else "unavailable",
                 "error": str(exc),
                 "derived_text": None,
                 "cached": False,
             }
+
+    def _image_files(
+        self, username: str, message: dict[str, Any], quality: str = "full",
+    ) -> tuple[list[Path], list[Path], str | None, Exception | None]:
+        """Local files for an image message: (pictures, thumbnails, decoded variant, error).
+
+        The decoded ``msg/attach`` file comes first; plain copies in WeChat's
+        own cache directory follow.
+        """
+        pictures: list[Path] = []
+        thumbnails: list[Path] = []
+        variant = None
+        error: Exception | None = None
+        timestamp = int(message["timestamp"])
+        try:
+            decoded = self.images.decode(
+                username, timestamp, (message.get("image") or {}).get("file_id"),
+                quality=quality,
+            )
+            variant = decoded.get("variant")
+            (thumbnails if variant == "thumb" else pictures).append(Path(decoded["path"]))
+        except RuntimeError as exc:
+            error = exc
+        if self.account is not None:
+            for cached_image in _image_candidates(
+                self.account, username, int(message["local_id"]), timestamp,
+            ):
+                (thumbnails if is_thumbnail_source(cached_image) else pictures).append(cached_image)
+        return pictures, thumbnails, variant, error
+
+    def attachment_info(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """Where a video or document message lives on this computer, if it does."""
+        if "video" in message:
+            kind, details, locate = "video", message["video"], locate_video
+        elif "file" in message:
+            kind, details, locate = "file", message["file"], locate_file
+        else:
+            return None
+        if self.account is None:
+            return {"media_kind": kind, "status": "unavailable", "error": "未找到本机微信账号目录。"}
+        return {"media_kind": kind} | locate(self.account, int(message["timestamp"]), details)
 
     def enrich_messages(
         self,
@@ -653,34 +724,54 @@ class MediaTextExtractor:
         language: str,
         model: str,
         refresh: bool = False,
+        budget_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Automatically replace image/voice/sticker placeholders with derived text."""
+        """Replace image/voice/sticker placeholders with derived text; locate videos and files.
 
-        enriched: list[dict[str, Any]] = []
-        for message in messages:
+        Newest messages are handled first. Once ``budget_seconds`` is used up
+        the rest only take cached results and are marked ``pending``, so one
+        slow batch of OCR or speech recognition cannot time the whole call out.
+        """
+
+        started = time.monotonic()
+        enriched = list(messages)
+        newest_first = sorted(
+            range(len(messages)),
+            key=lambda index: int(messages[index].get("timestamp") or 0),
+            reverse=True,
+        )
+        for index in newest_first:
+            message = messages[index]
             base_type, _ = split_type(message.get("local_type"))
+            attachment = self.attachment_info(message) if base_type in (43, 49) else None
+            if attachment is not None:
+                enriched[index] = message | {"media": attachment}
+                continue
             if base_type not in (3, 34, 47):
-                enriched.append(message)
                 continue
             chat = message.get("chat") or default_chat
             if not isinstance(chat, dict) or not chat.get("username"):
-                enriched.append(
-                    message
-                    | {
-                        "media": {
-                            "status": "unavailable",
-                            "error": "媒体消息缺少聊天标识，无法定位本机缓存。",
-                        }
+                enriched[index] = message | {
+                    "media": {
+                        "status": "unavailable",
+                        "error": "媒体消息缺少聊天标识，无法定位本机缓存。",
                     }
-                )
+                }
                 continue
+            over_budget = (
+                budget_seconds is not None
+                and time.monotonic() - started > budget_seconds
+            )
             result = self._derive_message(
                 chat=chat,
                 message=message,
                 language=language,
                 model=model,
                 refresh=refresh,
+                cache_only=over_budget,
             )
+            if result is None:
+                result = {"status": "pending", "error": PENDING, "derived_text": None}
             item = message | {
                 "original_content": message.get("content", ""),
                 "media": result,
@@ -701,8 +792,100 @@ class MediaTextExtractor:
                     item["content_source"] = "voice_transcript"
                 else:
                     item["content_source"] = "sticker_recognition"
-            enriched.append(item)
+            enriched[index] = item
         return enriched
+
+    def export_message(
+        self,
+        chat: dict[str, Any],
+        message: dict[str, Any],
+        directory: Path,
+        *,
+        quality: str = "full",
+    ) -> dict[str, Any]:
+        """Copy one message's attachment into ``directory`` as an ordinary file."""
+
+        base_type, _ = split_type(message.get("local_type"))
+        timestamp = int(message["timestamp"])
+        entry: dict[str, Any] = {
+            key: message.get(key) for key in ("local_id", "sender", "timestamp", "time")
+        }
+        stamp = datetime.fromtimestamp(timestamp).strftime("%Y%m%d_%H%M%S")
+        who = re.sub(r"[\\/:*?\"<>|\s]+", "_", str(message.get("sender") or "unknown"))[:40]
+        prefix = f"{stamp}_{who}_{message.get('local_id')}"
+        try:
+            if base_type == 3:
+                entry["media_kind"] = "image"
+                pictures, thumbnails, variant, error = self._image_files(
+                    str(chat["username"]), message, quality,
+                )
+                ordered = thumbnails + pictures if quality == "thumb" else pictures + thumbnails
+                if not ordered:
+                    raise NotDownloaded(f"本机没有这张图片：{error or '在电脑微信里点开这张图片后再取。'}")
+                source = ordered[0]
+                name = f"{prefix}{source.suffix or '.jpg'}"
+                if source in thumbnails:
+                    entry["variant"] = "thumb"
+                    if quality != "thumb":
+                        entry["note"] = THUMBNAIL_ONLY
+                else:
+                    entry["variant"] = variant or "cache"
+            elif base_type == 34:
+                entry["media_kind"] = "voice"
+                voice_data = _voice_blob(self.snapshot, str(chat["username"]), int(message["local_id"]), timestamp)
+                if not voice_data:
+                    raise NotDownloaded(VOICE_NOT_DOWNLOADED)
+                destination = directory / f"{prefix}.wav"
+                if destination.exists():
+                    return entry | {"status": "skipped_existing", "exported_to": str(destination)}
+                with _voice_wav(voice_data) as wav_path:
+                    destination, _ = copy_into(wav_path, directory, destination.name)
+                return entry | {"status": "exported", "exported_to": str(destination)}
+            else:
+                located = self.attachment_info(message)
+                if located is None:
+                    return entry | {"status": "unavailable", "error": "这条消息没有可导出的附件。"}
+                entry["media_kind"] = located["media_kind"]
+                if located.get("status") != "ok":
+                    return entry | {key: located[key] for key in ("status", "error") if key in located}
+                source = Path(located["path"])
+                name = f"{prefix}_{source.name}" if located["media_kind"] == "file" else f"{prefix}{source.suffix}"
+            destination, created = copy_into(source, directory, name)
+            return entry | {
+                "status": "exported" if created else "skipped_existing",
+                "exported_to": str(destination),
+            }
+        except NotDownloaded as exc:
+            return entry | {"status": "not_downloaded", "error": str(exc)}
+        except (OSError, RuntimeError) as exc:
+            return entry | {"status": "unavailable", "error": str(exc)}
+
+    def export_media(
+        self,
+        *,
+        chat: str,
+        media_types: set[str],
+        output_dir: Path,
+        start_ts: int | None,
+        end_ts: int | None,
+        limit: int,
+        sender: str | None = None,
+        quality: str = "full",
+    ) -> dict[str, Any]:
+        """Export images, voice (as WAV), videos and documents of one chat."""
+
+        page = self.store.media_messages(chat, media_types, start_ts, end_ts, limit, 0, sender=sender)
+        items = [self.export_message(page["chat"], message, output_dir, quality=quality) for message in page["items"]]
+        counts: dict[str, int] = {}
+        for item in items:
+            counts[item["status"]] = counts.get(item["status"], 0) + 1
+        return {
+            **{key: value for key, value in page.items() if key not in ("items", "offset", "next_offset")},
+            "output_dir": str(output_dir),
+            "items": items,
+            "result": counts,
+            "local_only": True,
+        }
 
     def decode_images(
         self,
@@ -734,6 +917,8 @@ class MediaTextExtractor:
                     quality=quality,
                 )
                 item |= {"status": "ok", **decoded}
+                if decoded.get("variant") == "thumb" and quality != "thumb":
+                    item["note"] = THUMBNAIL_ONLY
             except RuntimeError as exc:
                 item |= {"status": "unavailable", "error": str(exc)}
             items.append(item)
@@ -741,6 +926,7 @@ class MediaTextExtractor:
             **{key: value for key, value in page.items() if key not in ("items", "media_types")},
             "items": items,
             "decoded": sum(item["status"] == "ok" for item in items),
+            "thumbnail_only": sum(item.get("variant") == "thumb" for item in items),
             "local_only": True,
         }
 
@@ -801,6 +987,8 @@ class MediaTextExtractor:
                 if item is None:
                     continue
                 if item.get("media_kind") not in media_types:
+                    continue
+                if item.get("media_kind") == "image" and is_thumbnail_source(item.get("media_source")):
                     continue
                 chat_data = item.get("chat") or {}
                 if chat and chat.casefold() not in " ".join(

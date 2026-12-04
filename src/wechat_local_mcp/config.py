@@ -82,6 +82,15 @@ def media_image_dir() -> Path:
     return media_text_dir().parent / "media-images"
 
 
+def collect_state_file() -> Path:
+    """Which trigger messages ``wechat_collect`` has already handed out."""
+
+    configured = os.environ.get("WECHAT_COLLECT_STATE_FILE")
+    if configured:
+        return Path(configured).expanduser()
+    return media_text_dir().parent / "collect-state.json"
+
+
 def whisper_model() -> str:
     """Return the local MLX Whisper model identifier used for voice messages."""
 

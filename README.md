@@ -10,7 +10,9 @@
 
 请让 Agent 先读 [INSTALL.md：安装、验证与排障](INSTALL.md)。它可以从全新克隆开始，生成适合当前电脑的配置，并自动验证 MCP 握手。Claude Code、Codex 以及支持 stdio 的客户端均可接入。
 
-**v0.5.0：默认轻量安装；默认只同步聊天必需库；未变化文件直接跳过；中断可续；每次同步返回耗时和处理量。** 第一次大数据库仍需解密；之后按文件增量。微信可以保持运行：带 WAL 的库会和 WAL 一起复制到临时副本，回放已提交的写入后再解密，源文件只读。详见 [性能说明与可复现测试](PERFORMANCE.md)。
+**v0.6.0：读取前自动同步快照；返回结果限制长度并可分页；搜索先在存储层预筛；通讯录里没有的会话也能读；新增按触发词收集归档的 `wechat_collect` 和导出图片、语音、视频、文件的 `wechat_export_media`；MCP SDK 升到 2.x，支持 `server/discover` 握手。** 见下文[自动同步与结果长度](#自动同步与结果长度)和[用触发词收集和归档](#用触发词收集和归档)。
+
+v0.5.0 起默认轻量安装，未变化文件直接跳过，中断可续，每次同步返回耗时和处理量。第一次大数据库仍需解密；之后按文件增量。微信可以保持运行：带 WAL 的库会和 WAL 一起复制到临时副本，回放已提交的写入后再解密，源文件只读。详见 [性能说明与可复现测试](PERFORMANCE.md)。
 
 MCP 接通不等于完整历史已就绪：精确历史需要你自己的密钥或明文快照；没有密钥可先使用可选的窗口 OCR。Windows 暂不提供自动密钥捕获，微信版本升级也可能影响兼容性。
 
@@ -211,16 +213,48 @@ Windows PowerShell 示例：
 
 所有读取、搜索、汇总和待办工具默认使用 `response_format="json"`。响应同时包含：
 
-- JSON 文本内容，兼容只读取 MCP `content` 的客户端。
-- 原始对象形式的 `structuredContent`，方便支持结构化工具输出的客户端直接消费。
+- 紧凑的 JSON 文本内容，兼容只读取 MCP `content` 的客户端。
+- 同一份数据的 `structuredContent`，方便支持结构化工具输出的客户端直接消费。
 
-如需适合人工阅读的文本，可以显式传入 `response_format="markdown"`；此时 `structuredContent` 仍会保留。
+`response_format="markdown"` 返回逐行的聊天文本（时间、发送者、内容），同样的消息大约只占 JSON 的一半长度；这时 `structuredContent` 里是这段文本和分页信息，不再重复消息列表。
+
+消息默认用精简字段（`detail="compact"`，字段名与 full 相同，只是更少）：`local_id`、`time`、`sender`、`kind`、`content`，以及有内容时才出现的 `reply_to`、`mentions`、`media`、`from_me`。需要 `server_id`、OCR 分块、转写分段、合并转发的分层结构等全部元数据时传 `detail="full"`。
+
+## 自动同步与结果长度
+
+读取类工具在读之前先做一次增量同步（联系人、消息、语音、表情，60 秒内不重复），所以不需要先调用 `wechat_sync`。每个结果都带 `snapshot`：
+
+```json
+{"auto_sync": true, "complete": true, "updated": ["message/message_0.db"], "sync_seconds": 2.2}
+```
+
+`complete` 为 `false` 时 `snapshot.warning` 会说明原因，例如某个 `message_N.db` 没有密钥，那个分片里的消息读不到。没有密钥文件时 `auto_sync` 为 `false`，工具读取现有快照。用 `WECHAT_AUTO_SYNC_SECONDS` 调整间隔，设为 `0` 关闭。
+
+MCP 客户端会截掉过长的工具结果。这里的结果默认不超过约 20,000 个字符（`WECHAT_MAX_RESPONSE_CHARS` 或每次调用的 `max_chars` 可改），放不下的部分用分页取：
+
+- `wechat_read_chat` 返回范围内最新的一批，`has_more` 为 `true` 时把 `next_end_time` 作为下一次的 `end_time`，接着往前读，不重复也不漏。
+- `wechat_search_messages`、`wechat_recent_chats`、`wechat_collect` 用 `next_offset`。
+
+新的图片 OCR 和语音转写每次调用最多用 20 秒（`WECHAT_MEDIA_BUDGET_SECONDS`）。超出的消息标 `media.status="pending"`，再调一次会继续，已识别的结果有缓存。
+
+## 用触发词收集和归档
+
+在任意聊天里写一句带触发词的话，Agent 就能把它和它指向的内容取出来。触发词默认是 `@bot`，可以换成任何词（参数 `keyword` 或环境变量 `WECHAT_COLLECT_KEYWORD`）。两种写法：
+
+- 单独一句：`@bot 记一下，周五前给客户报价`。
+- 引用某条消息再回复：`@bot 归档`。被引用的那条消息会按 `server_id` 找回原文和附件。
+
+`wechat_collect` 对每条触发消息返回指令文字、被引用的消息、前后若干条上下文（`context_before` 默认 5，`context_after` 默认 0），其中的图片带 OCR 文字和本机路径，语音带转写，视频和文件带本机路径。
+
+传 `output_dir` 时，每条触发消息建一个文件夹，里面是 `note.md`（带 frontmatter 的 Markdown，附件用相对链接）和取出来的原件：图片为 jpg/png，语音为 wav，视频和文件原样复制。`output_dir` 可以直接指向 Obsidian 库里的文件夹。
+
+`only_new=true` 只返回还没收集过的触发消息，并把这次返回的记为已收集，适合定时跑；`mark=false` 只看不记。`mine_only=true` 只要账号本人发的。记录保存在本机 `wechat-local-vault/collect-state.json`。这个工具只读微信数据，不会向任何聊天发送消息，所以触发词不需要对应一个真实的群成员。
 
 ## 可用工具
 
 - `wechat_status`：检查微信版本、数据库、密钥与快照状态。
 - `wechat_sync`：按 keys.json 增量解密数据库到独立快照目录，支持 `profile` / `dry_run` / `force`。
-- `wechat_list_chats`：列出联系人和群聊，支持分页。
+- `wechat_list_chats`：按昵称、备注、群名、微信号或微信 ID 列出联系人和群聊，支持分页；通讯录里没有但有聊天记录的会话（例如已退出的群）也会列出，标 `in_contacts=false`。
 - `wechat_recent_chats`：按最后一条消息的时间从新到旧列出会话，附最后一条消息的时间、发送人和摘要，支持分页和按群聊、联系人筛选。
 - `wechat_read_chat`：按昵称、备注、群名或微信 ID 读取消息，并自动理解图片、截图、表情包、语音及合并转发消息。
 - `wechat_search_messages`：按关键词、聊天和时间范围搜索普通消息及已自动转换的媒体文字。
@@ -230,6 +264,8 @@ Windows PowerShell 示例：
 - `wechat_media_status`：检查图片/表情缓存、图片密钥、ffmpeg、本机 OCR、SILK 解码和离线 Whisper 是否就绪。
 - `wechat_view_images`：解码指定聊天的图片附件，直接以图片内容返回给模型查看，可按时间段和发送者筛选。
 - `wechat_export_images`：把指定聊天的图片解码后导出到一个文件夹（如 Obsidian 附件目录）。
+- `wechat_export_media`：把指定聊天的图片、语音（转成 wav）、视频和文件导出到一个文件夹，可按类型、时间段和发送者筛选。
+- `wechat_collect`：找出带触发词（默认 `@bot`）的消息，连同被引用的消息、上下文和附件一起返回，可选归档为 Markdown 笔记加原件。
 - `wechat_ui_diagnose`：诊断屏幕录制/OCR 只读兜底。
 - `wechat_list_recent_chats`：数据库快照不可用时读取当前窗口可见会话。
 - `wechat_read_chat_ui`：数据库快照不可用时用本机 OCR 读取聊天。
@@ -239,10 +275,9 @@ Windows PowerShell 示例：
 
 ### 图片、截图、表情包、合并转发消息和语音
 
-先准备最新明文快照并安装媒体依赖：
+先安装媒体依赖（语音和表情库由读取前的自动同步负责，不需要手动同步）：
 
 ```bash
-.venv/bin/python -m wechat_local_mcp.cli sync --profile media
 uv sync --locked --inexact --extra ui --extra media --python 3.12
 ```
 
@@ -262,8 +297,21 @@ uv sync --locked --inexact --extra ui --extra media --python 3.12
 - `original_content` 保留原来的 `[图片]`、`[表情包]`、`[语音]` 占位信息；
 - `content_source` 标识 `image_ocr`、`screenshot_ocr`、`sticker_recognition` 或 `voice_transcript`；
 - `message_kind` 会区分 `image`、启发式的 `screenshot_candidate`、`sticker` 和 `voice`；
-- `media` 保留引擎、模型、置信信息、分段和 `cached` 状态；
-- 无法识别时的具体原因，例如“图片未在本机缓存”。
+- `media.status` 说明这条附件的情况，`detail="full"` 时还带引擎、模型、置信信息、分段和 `cached` 状态。
+
+`media.status` 的取值：
+
+| 取值 | 含义 |
+| --- | --- |
+| `ok` | 已识别或已定位；`media.path` 是本机文件路径 |
+| `thumbnail_only` | 本机只有约 200 像素的缩略图，文字认不出来，不做 OCR；在电脑微信里点开这张图后再读 |
+| `not_downloaded` | 语音、视频或文件还没有下载到这台电脑；在电脑微信里点开一次后再读 |
+| `pending` | 这次调用的识别时间已用完；再调一次继续 |
+| `unavailable` | 其他原因读不了，原因在 `media.error`（`detail="full"`） |
+
+微信电脑版只在聊天窗口里看过的图片才会下载较大的版本，没点开过的只有缩略图。这是数据不在本机，工具取不到，也不会联网去下载。每个结果的 `media_text` 给出各状态的条数。
+
+视频读取 `msg/video/<年-月>/` 下的 mp4，文件读取 `msg/file/<年-月>/` 下的原件；文件按消息里记录的保存名和大小核对，同名但大小不同时在结果里标出。
 
 `wechat_search_messages` 会同时搜索普通文本和这些自动生成的媒体文字缓存，不需要 Agent 选择另一套搜索工具。
 
