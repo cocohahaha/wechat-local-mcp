@@ -60,7 +60,7 @@ INSTRUCTIONS = (
     "结果默认是精简字段并限制了长度：has_more 为 true 时用 next_end_time 或 next_offset 接着读。"
     "图片、语音、视频、文件只有下载到这台电脑后才取得到，media.status 会如实标出。"
     "用户在聊天里写了触发词（默认 @bot）要记录或归档的内容，用 wechat_collect 取。"
-    "触发词是对它所在那段讨论下的指令，不是只针对那一条消息：按 instruction 结合 context、after 和 quoted 一起整理，"
+    "触发词是对它前面那段讨论下的指令，不是只针对那一条消息：按 instruction 结合 context（上文）和 quoted 一起整理，"
     "segment.more_before 为 true 且指令指的范围更大时，按 segment.read_earlier_with 接着往前读。"
 )
 mcp = MCPServer("wechat-local-mcp", instructions=INSTRUCTIONS, version=__version__)
@@ -892,12 +892,13 @@ def _compact_trigger(entry: dict) -> dict:
     description=(
         "找出聊天里带触发词（默认 @bot，可用 keyword 换成任何词）的消息：用户在任意聊天里写一句"
         "「@bot 记一下这个」，或引用某条消息回复「@bot 归档」，就是在要求记录。"
-        "触发词是对它所在那段讨论下的指令，不是只针对那一条消息，所以每条触发消息连同它所在的整段讨论一起返回："
-        "instruction（指令文字）、quoted（被引用的那条消息）、context（触发消息之前的讨论，从旧到新）、"
-        "after（之后的讨论）、segment（这段讨论的起止时间、参与者、是否还有更早或更晚的消息）；"
+        "触发词是对它前面那段讨论下的指令，不是只针对那一条消息，所以每条触发消息连同它的上文一起返回："
+        "instruction（指令文字）、quoted（被引用的那条消息）、context（触发消息之前的讨论，从旧到新，这是要整理的主体）、"
+        "segment（这段讨论的起止时间、参与者、是否还有更早的消息）；"
         "被引用的消息不在这段讨论里时，另给 quoted_context（它前后的几条）。"
         "讨论按间隔切段：相邻两条消息相隔超过 gap_minutes（默认 20 分钟）就算上一段结束，"
-        "往前最多 context_before 条（默认 60），往后最多 context_after 条（默认 20）；gap_minutes=0 时不切段，直接取固定条数。"
+        "往前最多 context_before 条（默认 60）；gap_minutes=0 时不切段，直接取固定条数。"
+        "默认不带触发消息之后的内容，指令明确指向后文时再传 context_after（放在 after 里）。"
         "segment.more_before 为 true 表示讨论在上限之前还在继续（热闹的群里常见），"
         "指令指的范围更大时用 segment.read_earlier_with 里的 wechat_read_chat 参数接着往前读。"
         "其中图片带 OCR 文字和本机路径，语音带转写，视频和文件带本机路径。"
@@ -919,7 +920,7 @@ def wechat_collect(
     only_new: bool = False,
     mark: bool = True,
     context_before: int = 60,
-    context_after: int = 20,
+    context_after: int = 0,
     gap_minutes: int = 20,
     output_dir: str | None = None,
     limit: int = 20,

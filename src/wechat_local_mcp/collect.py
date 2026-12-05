@@ -2,9 +2,10 @@
 
 The workflow: write a keyword such as ``@bot`` in any chat, either on its own
 line with an instruction or as a reply quoting another message. An agent then
-asks for the triggers. A trigger is an instruction about the discussion it sits
-in, not about one message, so each comes back with the instruction, the quoted
-message and the run of conversation around it (cut where the chat went quiet),
+asks for the triggers. A trigger is an instruction about the discussion that led
+up to it, not about one message, so each comes back with the instruction, the
+quoted message and the run of conversation before it (cut where the chat went
+quiet; what was said afterwards only on request),
 with attachments (images, voice, videos, documents). Optionally everything is
 written to a folder as a Markdown note plus files; the note has a section the
 agent fills with what the instruction asked for. Everything is read from the
@@ -204,7 +205,7 @@ def collect(
     limit: int = 20,
     offset: int = 0,
     context_before: int = 60,
-    context_after: int = 20,
+    context_after: int = 0,
     gap_minutes: int = 20,
     output_dir: Path | None = None,
     only_new: bool = False,

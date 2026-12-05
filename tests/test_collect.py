@@ -247,10 +247,14 @@ def test_collect_returns_instruction_quote_context_and_attachments(tools, tmp_pa
     assert by_id[6]["quoted"]["content"] == "周五前把报价发给客户"
     # The whole run of conversation comes back in order, the quoted message in its place.
     assert [m["local_id"] for m in by_id[6]["context"]] == [1, 2, 3, 4, 5]
-    assert [m["local_id"] for m in by_id[6]["after"]] == [7, 8, 9]
+    # What matters is what was said before the trigger; later messages come only on request.
+    assert by_id[6]["after"] == [] and by_id[6]["segment"]["more_after"] is False
     assert by_id[6]["context"][1]["content"] == "报价 12 万"
-    assert by_id[6]["segment"]["participants"] == ["Alice", "我", "Bob"]
-    assert by_id[6]["segment"]["messages"] == 9 and by_id[6]["segment"]["more_before"] is False
+    assert by_id[6]["segment"]["participants"] == ["Alice", "我"]
+    assert by_id[6]["segment"]["messages"] == 6 and by_id[6]["segment"]["more_before"] is False
+    later = tools.wechat_collect(keyword="记一下", context_after=20).structured_content["triggers"][0]
+    assert [m["local_id"] for m in later["after"]] == [7, 8, 9]
+    assert later["segment"]["participants"] == ["Alice", "我", "Bob"] and later["segment"]["messages"] == 9
     assert "quoted_context" not in by_id[6]
     assert by_id[8]["quoted"]["local_id"] == 2 and by_id[8]["quoted"]["media"]["path"].endswith(".jpg")
     assert by_id[9]["quoted"] is None and by_id[9]["quoted_missing"] is True
@@ -316,6 +320,8 @@ def test_collect_brings_the_discussion_and_stops_where_the_chat_went_quiet(tools
         (8, 7008, 2, 120, "明天聚餐吗", 1),
     ])
     entry = tools.wechat_collect(chats=["讨论群"]).structured_content["triggers"][0]
+    assert entry["after"] == [] and entry["segment"]["messages"] == 4
+    entry = tools.wechat_collect(chats=["讨论群"], context_after=20).structured_content["triggers"][0]
     assert entry["instruction"] == "整理一下这段预算讨论" and entry["quoted"] is None
     assert [m["content"] for m in entry["context"]] == ["预算要不要加到 30 万", "我觉得 25 万够了", "那先按 25 万报"]
     assert [m["content"] for m in entry["after"]] == ["另外交付日期是 20 号"]
@@ -325,7 +331,7 @@ def test_collect_brings_the_discussion_and_stops_where_the_chat_went_quiet(tools
     assert "read_earlier_with" not in segment
 
     # A wider gap joins the earlier topic; gap_minutes=0 falls back to plain counts.
-    wide = tools.wechat_collect(chats=["讨论群"], gap_minutes=45).structured_content["triggers"][0]
+    wide = tools.wechat_collect(chats=["讨论群"], gap_minutes=45, context_after=20).structured_content["triggers"][0]
     assert len(wide["context"]) == 5 and len(wide["after"]) == 1
     fixed = tools.wechat_collect(chats=["讨论群"], gap_minutes=0, context_before=1, context_after=2).structured_content["triggers"][0]
     assert [m["local_id"] for m in fixed["context"]] == [5] and [m["local_id"] for m in fixed["after"]] == [7, 8]
@@ -437,6 +443,6 @@ def test_markdown_format_is_a_dense_transcript(tools) -> None:
     text = result.content[0].text
     assert "**我**：@bot 记一下这个报价（回复 Alice：原话）" in text
     assert "messages" not in result.structured_content and result.structured_content["text"] == text
-    collected = tools.wechat_collect(mine_only=True, limit=1, offset=2, response_format="markdown").content[0].text
+    collected = tools.wechat_collect(mine_only=True, limit=1, offset=2, context_after=5, response_format="markdown").content[0].text
     assert "指令：记一下这个报价" in collected and "被引用的消息：" in collected
     assert "触发之前：" in collected and "触发之后：" in collected and "参与者 Alice、我、Bob" in collected
