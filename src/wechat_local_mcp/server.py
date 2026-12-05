@@ -31,6 +31,7 @@ from .formatting import (
     JsonToolResult,
     compact_media,
     compact_message,
+    dumps,
     fit,
     iso_local,
     max_chars as response_budget,
@@ -59,6 +60,8 @@ INSTRUCTIONS = (
     "结果默认是精简字段并限制了长度：has_more 为 true 时用 next_end_time 或 next_offset 接着读。"
     "图片、语音、视频、文件只有下载到这台电脑后才取得到，media.status 会如实标出。"
     "用户在聊天里写了触发词（默认 @bot）要记录或归档的内容，用 wechat_collect 取。"
+    "触发词是对它所在那段讨论下的指令，不是只针对那一条消息：按 instruction 结合 context、after 和 quoted 一起整理，"
+    "segment.more_before 为 true 且指令指的范围更大时，按 segment.read_earlier_with 接着往前读。"
 )
 mcp = MCPServer("wechat-local-mcp", instructions=INSTRUCTIONS, version=__version__)
 
@@ -816,6 +819,43 @@ def wechat_export_media(
     return output(data | {"items": kept, "items_truncated_by_size": cut, "snapshot": snapshot}, "json")
 
 
+def _trim_discussion(entry: dict, budget: int) -> dict:
+    """Make one trigger fit the answer on its own: drop the far ends of its discussion.
+
+    The messages next to the trigger matter most, so later ones go first, then
+    the oldest. What was dropped stays reachable through ``segment``.
+    """
+    if len(dumps(entry)) <= budget:
+        return entry
+    entry = dict(entry)
+    entry.pop("quoted_context", None)
+    context, after = list(entry.get("context") or []), list(entry.get("after") or [])
+    own_time = entry.get("time") or (entry.get("trigger") or {}).get("time")
+    cut_before = cut_after = False
+
+    def built() -> dict:
+        segment = dict(entry.get("segment") or {}) | {
+            "messages": len(context) + len(after) + 1, "trimmed_to_fit": True,
+        }
+        if cut_before:
+            oldest = context[0].get("time") if context else own_time
+            segment |= {"more_before": True, "start": oldest,
+                        "read_earlier_with": {"tool": "wechat_read_chat", "end_time": oldest}}
+        if cut_after:
+            newest = after[-1].get("time") if after else own_time
+            segment |= {"more_after": True, "end": newest,
+                        "read_later_with": {"tool": "wechat_read_chat", "start_time": newest}}
+        return entry | {"context": context, "after": after, "segment": segment}
+
+    while after and len(dumps(built())) > budget:
+        after.pop()
+        cut_after = True
+    while context and len(dumps(built())) > budget:
+        context.pop(0)
+        cut_before = True
+    return built()
+
+
 def _compact_trigger(entry: dict) -> dict:
     trigger = entry["trigger"]
     result = {
@@ -827,7 +867,11 @@ def _compact_trigger(entry: dict) -> dict:
         "text": trigger.get("content"),
         "quoted": compact_message(entry["quoted"]) if entry.get("quoted") else None,
         "context": [compact_message(item) for item in entry.get("context", [])],
+        "after": [compact_message(item) for item in entry.get("after", [])],
+        "segment": entry.get("segment"),
     }
+    if entry.get("quoted_context"):
+        result["quoted_context"] = [compact_message(item) for item in entry["quoted_context"]]
     if trigger.get("from_me"):
         result["from_me"] = True
     if entry.get("quoted_missing"):
@@ -848,10 +892,19 @@ def _compact_trigger(entry: dict) -> dict:
     description=(
         "找出聊天里带触发词（默认 @bot，可用 keyword 换成任何词）的消息：用户在任意聊天里写一句"
         "「@bot 记一下这个」，或引用某条消息回复「@bot 归档」，就是在要求记录。"
-        "每条触发消息返回：指令文字、被引用的那条消息、前后上下文，以及其中图片（OCR 文字和本机路径）、"
-        "语音（转写）、视频和文件（本机路径）。"
+        "触发词是对它所在那段讨论下的指令，不是只针对那一条消息，所以每条触发消息连同它所在的整段讨论一起返回："
+        "instruction（指令文字）、quoted（被引用的那条消息）、context（触发消息之前的讨论，从旧到新）、"
+        "after（之后的讨论）、segment（这段讨论的起止时间、参与者、是否还有更早或更晚的消息）；"
+        "被引用的消息不在这段讨论里时，另给 quoted_context（它前后的几条）。"
+        "讨论按间隔切段：相邻两条消息相隔超过 gap_minutes（默认 20 分钟）就算上一段结束，"
+        "往前最多 context_before 条（默认 60），往后最多 context_after 条（默认 20）；gap_minutes=0 时不切段，直接取固定条数。"
+        "segment.more_before 为 true 表示讨论在上限之前还在继续（热闹的群里常见），"
+        "指令指的范围更大时用 segment.read_earlier_with 里的 wechat_read_chat 参数接着往前读。"
+        "其中图片带 OCR 文字和本机路径，语音带转写，视频和文件带本机路径。"
+        "收到结果后要做的事：按 instruction 把这段讨论整理出来（结论、分歧、待办、相关的图片和文件），而不是复述触发消息本身。"
         "给了 output_dir 时，每条触发消息建一个文件夹，放入 note.md 和取出来的附件原件（图片、语音 wav、视频、文件），"
-        "可以直接指向 Obsidian 库里的文件夹。"
+        "可以直接指向 Obsidian 库里的文件夹；note.md 里有「## 整理」一节，把整理结果写进这一节，"
+        "下面的原始对话不要改。重复收集同一条触发消息时，已写的「整理」会保留。"
         "only_new=true 只返回还没收集过的，并把这次返回的记为已收集（mark=false 则不记）；"
         "mine_only=true 只要用户自己发的。读取前自动同步快照；不会向微信发送任何消息。"
     ),
@@ -865,8 +918,9 @@ def wechat_collect(
     mine_only: bool = False,
     only_new: bool = False,
     mark: bool = True,
-    context_before: int = 5,
-    context_after: int = 0,
+    context_before: int = 60,
+    context_after: int = 20,
+    gap_minutes: int = 20,
     output_dir: str | None = None,
     limit: int = 20,
     offset: int = 0,
@@ -876,8 +930,10 @@ def wechat_collect(
 ) -> JsonToolResult:
     if not 1 <= limit <= 200 or offset < 0:
         raise ValueError("limit must be 1-200 and offset must be >= 0")
-    if not 0 <= context_before <= 50 or not 0 <= context_after <= 50:
-        raise ValueError("context_before and context_after must be 0-50")
+    if not 0 <= context_before <= 200 or not 0 <= context_after <= 200:
+        raise ValueError("context_before and context_after must be 0-200")
+    if not 0 <= gap_minutes <= 1440:
+        raise ValueError("gap_minutes must be 0-1440")
     if detail not in ("compact", "full"):
         raise ValueError("detail must be 'compact' or 'full'")
     snapshot = _freshen()
@@ -887,18 +943,23 @@ def wechat_collect(
         keyword=keyword or default_keyword(),
         chats=chats, start_ts=_ts(start_time), end_ts=_ts(end_time),
         mine_only=mine_only, limit=limit, offset=offset,
-        context_before=context_before, context_after=context_after,
+        context_before=context_before, context_after=context_after, gap_minutes=gap_minutes,
         output_dir=Path(output_dir).expanduser() if output_dir else None,
         only_new=only_new, state_file=collect_state_file(),
         language="zh", model=whisper_model(), budget_seconds=_media_budget(),
     )
     related = [
         message for entry in data["triggers"]
-        for message in ([entry["quoted"]] if entry.get("quoted") else []) + entry.get("context", [])
+        for message in ([entry["quoted"]] if entry.get("quoted") else [])
+        + entry.get("context", []) + entry.get("after", []) + entry.get("quoted_context", [])
     ]
     entries = data["triggers"]
-    triggers = entries if detail == "full" else [_compact_trigger(entry) for entry in entries]
-    kept, cut = fit(triggers, response_budget(max_chars))
+    budget = response_budget(max_chars)
+    triggers = [
+        _trim_discussion(entry if detail == "full" else _compact_trigger(entry), budget)
+        for entry in entries
+    ]
+    kept, cut = fit(triggers, budget)
     data["count"] = len(kept)
     if only_new:
         # Collected items leave the "new" list, so the next call starts from the top again.

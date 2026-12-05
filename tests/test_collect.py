@@ -13,7 +13,7 @@ import sqlite3
 import pytest
 import zstandard as zstd
 
-from wechat_local_mcp import server
+from wechat_local_mcp import collect, server
 from wechat_local_mcp.attachments import locate_file, locate_video
 from wechat_local_mcp.media import MediaTextExtractor
 from wechat_local_mcp.store import ChatStore, packed_strings, search_prefilter
@@ -245,9 +245,13 @@ def test_collect_returns_instruction_quote_context_and_attachments(tools, tmp_pa
     by_id = {item["local_id"]: item for item in data["triggers"]}
     assert by_id[6]["instruction"] == "记一下这个报价" and by_id[6]["from_me"] is True
     assert by_id[6]["quoted"]["content"] == "周五前把报价发给客户"
-    # The quoted message is not repeated in the context, which keeps its own attachments.
-    assert [m["local_id"] for m in by_id[6]["context"]] == [2, 3, 4, 5]
-    assert by_id[6]["context"][0]["content"] == "报价 12 万"
+    # The whole run of conversation comes back in order, the quoted message in its place.
+    assert [m["local_id"] for m in by_id[6]["context"]] == [1, 2, 3, 4, 5]
+    assert [m["local_id"] for m in by_id[6]["after"]] == [7, 8, 9]
+    assert by_id[6]["context"][1]["content"] == "报价 12 万"
+    assert by_id[6]["segment"]["participants"] == ["Alice", "我", "Bob"]
+    assert by_id[6]["segment"]["messages"] == 9 and by_id[6]["segment"]["more_before"] is False
+    assert "quoted_context" not in by_id[6]
     assert by_id[8]["quoted"]["local_id"] == 2 and by_id[8]["quoted"]["media"]["path"].endswith(".jpg")
     assert by_id[9]["quoted"] is None and by_id[9]["quoted_missing"] is True
     assert "from_me" not in by_id[7]
@@ -270,11 +274,114 @@ def test_collect_archives_a_note_with_the_original_files(tools, tmp_path) -> Non
     assert next(folder.glob("*.pdf")).read_bytes() == b"%PDF-1.7 fake report"
     note = (folder / "note.md").read_text(encoding="utf-8")
     assert "指令：@bot 这个报价" in note and "周五前把报价发给客户" in note
+    assert "## 整理" in note and "← 记一下" in note and note.index("## 整理") < note.index("## 对话")
     assert "![" in note and ".mp4" in note and 'chat: "项目群"' in note
     assert {item["status"] for item in entry["exports"]} == {"exported"}
 
+    # What the agent wrote under 整理 survives collecting the same trigger again.
+    (folder / "note.md").write_text(note.replace(collect.SUMMARY_PLACEHOLDER, "结论：周五前报价，12 万。"), encoding="utf-8")
     again = tools.wechat_collect(keyword="记一下", output_dir=str(out)).structured_content
     assert {item["status"] for item in again["triggers"][0]["exports"]} == {"skipped_existing"}
+    rewritten = (folder / "note.md").read_text(encoding="utf-8")
+    assert "结论：周五前报价，12 万。" in rewritten and collect.SUMMARY_PLACEHOLDER not in rewritten
+
+
+TALK = "talk@chatroom"
+
+
+def add_talk(snapshot: Path, rows: list[tuple]) -> None:
+    """A second group whose messages are spread over time: (local_id, server_id, sender, minute, text)."""
+    with sqlite3.connect(snapshot / "contact/contact.db") as con:
+        con.execute("INSERT INTO contact VALUES (?, '讨论群', '', '')", (TALK,))
+    with sqlite3.connect(snapshot / "message/message_0.db") as con:
+        con.execute("INSERT INTO Name2Id VALUES (?)", (TALK,))
+        con.execute(f"CREATE TABLE [{table(TALK)}] {COLUMNS}")
+        con.executemany(
+            f"INSERT INTO [{table(TALK)}] VALUES (?, ?, ?, ?, ?, ?, 0, '', NULL)",
+            [(lid, sid, kind, who, T0 + minute * 60, text) for lid, sid, who, minute, text, kind in rows],
+        )
+
+
+def test_collect_brings_the_discussion_and_stops_where_the_chat_went_quiet(tools, world) -> None:
+    add_talk(world[0], [
+        (1, 7001, 2, 0, "上周的旧话题", 1),
+        (2, 7002, 2, 1, "旧话题的回应", 1),
+        # 40 quiet minutes, then the discussion the instruction is about
+        (3, 7003, 2, 41, "预算要不要加到 30 万", 1),
+        (4, 7004, 3, 43, "我觉得 25 万够了", 1),
+        (5, 7005, 2, 50, "那先按 25 万报", 1),
+        (6, 7006, 1, 52, "@bot 整理一下这段预算讨论", 1),
+        (7, 7007, 3, 55, "另外交付日期是 20 号", 1),
+        # another quiet stretch
+        (8, 7008, 2, 120, "明天聚餐吗", 1),
+    ])
+    entry = tools.wechat_collect(chats=["讨论群"]).structured_content["triggers"][0]
+    assert entry["instruction"] == "整理一下这段预算讨论" and entry["quoted"] is None
+    assert [m["content"] for m in entry["context"]] == ["预算要不要加到 30 万", "我觉得 25 万够了", "那先按 25 万报"]
+    assert [m["content"] for m in entry["after"]] == ["另外交付日期是 20 号"]
+    segment = entry["segment"]
+    assert segment["messages"] == 5 and segment["participants"] == ["Alice", "Bob", "我"]
+    assert segment["more_before"] is False and segment["more_after"] is False
+    assert "read_earlier_with" not in segment
+
+    # A wider gap joins the earlier topic; gap_minutes=0 falls back to plain counts.
+    wide = tools.wechat_collect(chats=["讨论群"], gap_minutes=45).structured_content["triggers"][0]
+    assert len(wide["context"]) == 5 and len(wide["after"]) == 1
+    fixed = tools.wechat_collect(chats=["讨论群"], gap_minutes=0, context_before=1, context_after=2).structured_content["triggers"][0]
+    assert [m["local_id"] for m in fixed["context"]] == [5] and [m["local_id"] for m in fixed["after"]] == [7, 8]
+
+
+def test_busy_discussion_is_capped_and_says_how_to_read_on(tools, world) -> None:
+    rows = [(i, 7000 + i, 2 + i % 2, i, f"第 {i} 句", 1) for i in range(1, 31)]
+    rows.append((31, 7031, 1, 31, "@bot 把今天的讨论整理成纪要", 1))
+    add_talk(world[0], rows)
+    entry = tools.wechat_collect(chats=["讨论群"], context_before=10).structured_content["triggers"][0]
+    assert [m["local_id"] for m in entry["context"]] == list(range(21, 31))
+    segment = entry["segment"]
+    assert segment["more_before"] is True and segment["read_earlier_with"]["tool"] == "wechat_read_chat"
+    earlier = tools.wechat_read_chat("讨论群", end_time=segment["read_earlier_with"]["end_time"], limit=5).structured_content
+    assert earlier["messages"][-1]["local_id"] == 21  # the boundary message repeats once, nothing is skipped
+
+    # One trigger that is too long for the answer loses its far end, not the answer its size limit.
+    small = tools.wechat_collect(chats=["讨论群"], max_chars=900).structured_content["triggers"][0]
+    assert 0 < len(small["context"]) < 30 and small["context"][-1]["local_id"] == 30
+    assert small["segment"]["trimmed_to_fit"] is True and small["segment"]["more_before"] is True
+    assert small["segment"]["read_earlier_with"]["end_time"] == small["context"][0]["time"]
+    assert len(json.dumps(small, ensure_ascii=False, separators=(",", ":"))) <= 900
+
+
+def test_quoted_message_from_an_earlier_discussion_brings_its_own_surroundings(tools, world, tmp_path) -> None:
+    add_talk(world[0], [
+        (1, 7001, 2, 0, "合同第三条要改", 1),
+        (2, 7002, 3, 2, "改成 30 天账期", 1),
+        (3, 7003, 2, 4, "同意", 1),
+        (4, 7004, 3, 300, "今天开会吗", 1),
+        (5, 7005, 1, 301, quote_xml("@bot 把这件事归档", 7001), 49 | (57 << 32)),
+    ])
+    out = tmp_path / "归档"
+    entry = tools.wechat_collect(chats=["讨论群"], output_dir=str(out)).structured_content["triggers"][0]
+    assert entry["quoted"]["content"] == "合同第三条要改"
+    assert [m["content"] for m in entry["context"]] == ["今天开会吗"]
+    assert [m["content"] for m in entry["quoted_context"]] == ["改成 30 天账期", "同意"]
+    note = Path(entry["note"]).read_text(encoding="utf-8")
+    assert "## 被引用消息前后的对话" in note and "改成 30 天账期" in note
+    assert 'participants: ["Bob", "我"]' in note
+
+
+def test_media_time_budget_is_shared_by_all_triggers_of_one_call(world, tools, monkeypatch) -> None:
+    budgets: list[float] = []
+    extractor = server._media()
+    original = extractor.enrich_messages
+
+    def spy(messages, **kwargs):
+        budgets.append(kwargs["budget_seconds"])
+        return original(messages, **kwargs)
+
+    monkeypatch.setattr(extractor, "enrich_messages", spy)
+    clock = iter(range(0, 1000, 15))
+    monkeypatch.setattr(collect.time, "monotonic", lambda: next(clock))
+    collect.collect(ChatStore(world[0], ME), extractor, keyword="@bot", budget_seconds=20)
+    assert budgets == [5, 0.0, 0.0, 0.0]
 
 
 def test_collect_only_new_remembers_what_it_handed_out(tools) -> None:
@@ -332,3 +439,4 @@ def test_markdown_format_is_a_dense_transcript(tools) -> None:
     assert "messages" not in result.structured_content and result.structured_content["text"] == text
     collected = tools.wechat_collect(mine_only=True, limit=1, offset=2, response_format="markdown").content[0].text
     assert "指令：记一下这个报价" in collected and "被引用的消息：" in collected
+    assert "触发之前：" in collected and "触发之后：" in collected and "参与者 Alice、我、Bob" in collected

@@ -194,9 +194,23 @@ def markdown(data: Any) -> str:
             lines.append(f"指令：{trigger.get('instruction', '')}")
             if trigger.get("quoted"):
                 lines += ["被引用的消息：", _line(trigger["quoted"])]
+            segment = trigger.get("segment") or {}
+            if segment:
+                lines.append(
+                    f"这段讨论：{segment.get('start', '')} 至 {segment.get('end', '')}，"
+                    f"{segment.get('messages', 0)} 条，参与者 {'、'.join(segment.get('participants') or [])}"
+                    + ("；更早还有消息" if segment.get("more_before") else "")
+                    + ("；之后还有消息" if segment.get("more_after") else "")
+                )
             if trigger.get("context"):
-                lines.append("上下文：")
+                lines.append("触发之前：")
                 lines.extend(_line(item) for item in trigger["context"])
+            if trigger.get("after"):
+                lines.append("触发之后：")
+                lines.extend(_line(item) for item in trigger["after"])
+            if trigger.get("quoted_context"):
+                lines.append("被引用消息前后：")
+                lines.extend(_line(item) for item in trigger["quoted_context"])
             if trigger.get("note"):
                 lines.append(f"归档：{trigger['note']}")
             lines.append("")

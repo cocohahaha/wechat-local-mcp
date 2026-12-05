@@ -938,6 +938,57 @@ class ChatStore:
             "after": [self._message(found) for found in later],
         }
 
+    def discussion(
+        self, username: str, timestamp: int, local_id: int, *,
+        gap_seconds: int = 1200, max_before: int = 60, max_after: int = 20,
+    ) -> dict[str, Any]:
+        """The run of conversation a message sits in.
+
+        Walks outwards from the message while consecutive messages are at most
+        ``gap_seconds`` apart, up to ``max_before`` and ``max_after`` messages.
+        ``more_before`` / ``more_after`` say the run continued past the cap,
+        which is the normal case in a busy group.
+        """
+        anchor = (int(timestamp), int(local_id))
+
+        def walk(rows: list[Any], cap: int) -> tuple[list[Any], bool]:
+            taken: list[Any] = []
+            previous = anchor[0]
+            for found in rows:
+                at = self._position(found)[0]
+                if abs(previous - at) > gap_seconds:
+                    return taken, False
+                if len(taken) >= cap:
+                    return taken, True
+                taken.append(found)
+                previous = at
+            return taken, False
+
+        earlier: list[Any] = []
+        later: list[Any] = []
+        more_before = more_after = False
+        if max_before > 0:
+            rows = [
+                found for found in self._rows([username], None, anchor[0], per_chat_limit=max_before + 21)
+                if self._position(found) < anchor
+            ]
+            rows.sort(key=self._position, reverse=True)
+            earlier, more_before = walk(rows, max_before)
+            earlier.reverse()
+        if max_after > 0:
+            rows = [
+                found for found in self._rows([username], anchor[0], None, order="asc", per_chat_limit=max_after + 21)
+                if self._position(found) > anchor
+            ]
+            rows.sort(key=self._position)
+            later, more_after = walk(rows, max_after)
+        return {
+            "before": [self._message(found) for found in earlier],
+            "after": [self._message(found) for found in later],
+            "more_before": more_before,
+            "more_after": more_after,
+        }
+
     def media_messages(
         self,
         chat: str,

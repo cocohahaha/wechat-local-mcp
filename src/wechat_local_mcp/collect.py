@@ -2,10 +2,13 @@
 
 The workflow: write a keyword such as ``@bot`` in any chat, either on its own
 line with an instruction or as a reply quoting another message. An agent then
-asks for the triggers; each comes back with the instruction, the quoted
-message, the surrounding messages and their attachments (images, voice,
-videos, documents), optionally written to a folder as a Markdown note plus
-files. Everything is read from the local snapshot; nothing is sent to WeChat.
+asks for the triggers. A trigger is an instruction about the discussion it sits
+in, not about one message, so each comes back with the instruction, the quoted
+message and the run of conversation around it (cut where the chat went quiet),
+with attachments (images, voice, videos, documents). Optionally everything is
+written to a folder as a Markdown note plus files; the note has a section the
+agent fills with what the instruction asked for. Everything is read from the
+local snapshot; nothing is sent to WeChat.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import os
+import time
 from pathlib import Path
 import re
 import tempfile
@@ -24,6 +28,8 @@ from .store import ChatStore, split_type
 TRIGGER_KINDS = {"text", "reply"}
 MEDIA_BASE_TYPES = {3, 34, 43, 49}
 _MAX_SEEN = 20_000
+SUMMARY_HEADING = "## 整理"
+SUMMARY_PLACEHOLDER = "（待整理：按上面的指令，结合下面的对话写在这里。）"
 
 
 def default_keyword() -> str:
@@ -96,14 +102,29 @@ def _note_line(message: dict[str, Any], exported: dict[str, Any] | None) -> list
     return lines
 
 
+def _kept_summary(path: Path) -> str | None:
+    """What an agent already wrote under the summary heading of an existing note."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    _, found, rest = text.partition(f"\n{SUMMARY_HEADING}\n")
+    if not found:
+        return None
+    body = re.split(r"\n## ", rest, maxsplit=1)[0].strip()
+    return body if body and body != SUMMARY_PLACEHOLDER else None
+
+
 def _write_note(
     directory: Path, keyword: str, chat: dict[str, Any], trigger: dict[str, Any],
-    instruction: str, quoted: dict[str, Any] | None, context: list[dict[str, Any]],
-    exports: dict[str, dict[str, Any]],
+    instruction: str, quoted: dict[str, Any] | None, before: list[dict[str, Any]],
+    after: list[dict[str, Any]], quoted_context: list[dict[str, Any]],
+    segment: dict[str, Any], exports: dict[str, dict[str, Any]],
 ) -> Path:
     def exported(message: dict[str, Any]) -> dict[str, Any] | None:
         return exports.get(_key(message, str(chat["username"])))
 
+    path = directory / "note.md"
     title = instruction or str(trigger.get("content") or "")[:40] or "微信记录"
     lines = [
         "---",
@@ -113,23 +134,62 @@ def _write_note(
         f"time: {trigger.get('time', '')}",
         f"sender: {json.dumps(str(trigger.get('sender') or ''), ensure_ascii=False)}",
         f"keyword: {json.dumps(keyword, ensure_ascii=False)}",
+        f"discussion_from: {segment.get('start', '')}",
+        f"discussion_to: {segment.get('end', '')}",
+        f"participants: {json.dumps(segment.get('participants', []), ensure_ascii=False)}",
         "---",
         "",
         f"# {title.splitlines()[0][:80]}",
         "",
         f"指令：{instruction or '（只有关键词，没有附加说明）'}",
         "",
+        SUMMARY_HEADING,
+        "",
+        _kept_summary(path) or SUMMARY_PLACEHOLDER,
+        "",
     ]
     if quoted is not None:
         lines += ["## 被引用的消息", ""] + _note_line(quoted, exported(quoted)) + [""]
-    if context:
-        lines += ["## 上下文", ""]
-        for message in context:
+    lines += ["## 对话", ""]
+    if segment.get("more_before"):
+        lines += [f"（这段讨论在 {segment.get('start', '')} 之前还有更早的消息，这里没有收入。）", ""]
+    for message in before:
+        lines += _note_line(message, exported(message))
+    marked = _note_line(trigger, None)
+    lines += [marked[0] + f"　← {keyword}"] + marked[1:]
+    for message in after:
+        lines += _note_line(message, exported(message))
+    lines.append("")
+    if quoted_context:
+        lines += ["## 被引用消息前后的对话", ""]
+        for message in quoted_context:
             lines += _note_line(message, exported(message))
         lines.append("")
-    path = directory / "note.md"
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
+
+
+def _segment(
+    trigger: dict[str, Any], before: list[dict[str, Any]], after: list[dict[str, Any]],
+    more_before: bool, more_after: bool, gap_minutes: int,
+) -> dict[str, Any]:
+    """Where the discussion starts and ends, and how to read past its edges."""
+    messages = before + [trigger] + after
+    participants = list(dict.fromkeys(str(m.get("sender") or "") for m in messages if m.get("sender")))
+    segment: dict[str, Any] = {
+        "start": messages[0].get("time"),
+        "end": messages[-1].get("time"),
+        "messages": len(messages),
+        "participants": participants,
+        "split_by": f"{gap_minutes} 分钟没有新消息" if gap_minutes else "固定条数",
+        "more_before": more_before,
+        "more_after": more_after,
+    }
+    if more_before:
+        segment["read_earlier_with"] = {"tool": "wechat_read_chat", "end_time": messages[0].get("time")}
+    if more_after:
+        segment["read_later_with"] = {"tool": "wechat_read_chat", "start_time": messages[-1].get("time")}
+    return segment
 
 
 def collect(
@@ -143,8 +203,9 @@ def collect(
     mine_only: bool = False,
     limit: int = 20,
     offset: int = 0,
-    context_before: int = 5,
-    context_after: int = 0,
+    context_before: int = 60,
+    context_after: int = 20,
+    gap_minutes: int = 20,
     output_dir: Path | None = None,
     only_new: bool = False,
     state_file: Path | None = None,
@@ -171,35 +232,62 @@ def collect(
     total = len(candidates)
     page = candidates[offset:offset + limit]
     triggers: list[dict[str, Any]] = []
+    started = time.monotonic()
     for trigger in page:
         chat = trigger["chat"]
         username = str(chat["username"])
         reply = trigger.get("reply_to") or {}
         quoted = store.find_by_server_id(username, reply.get("server_id")) if reply.get("server_id") else None
-        around = store.context(
-            username, int(trigger["timestamp"]), int(trigger["local_id"]),
-            before=context_before, after=context_after,
-        )
+        anchor = (username, int(trigger["timestamp"]), int(trigger["local_id"]))
+        if gap_minutes > 0:
+            around = store.discussion(
+                *anchor, gap_seconds=gap_minutes * 60, max_before=context_before, max_after=context_after,
+            )
+        else:
+            around = store.context(*anchor, before=context_before, after=context_after) | {
+                "more_before": False, "more_after": False,
+            }
         quoted_key = _key(quoted, username) if quoted else None
-        context = [
-            message for message in around["before"] + around["after"]
-            if _key(message, username) != quoted_key
-        ]
+        in_segment = {_key(message, username) for message in around["before"] + around["after"]}
+        near_quoted: list[dict[str, Any]] = []
+        if quoted is not None and quoted_key not in in_segment:
+            # The quoted message belongs to an earlier run of the chat: bring a little of that run too.
+            near = store.discussion(
+                username, int(quoted["timestamp"]), int(quoted["local_id"]),
+                gap_seconds=max(gap_minutes, 5) * 60, max_before=3, max_after=10,
+            )
+            near_quoted = [
+                message for message in near["before"] + near["after"]
+                if _key(message, username) not in in_segment
+                and _key(message, username) != _key(trigger, username)
+            ]
+        groups = [[quoted] if quoted else [], around["before"], around["after"], near_quoted]
+        # One time budget for the whole call, not one per trigger.
+        remaining = None if budget_seconds is None else max(0.0, budget_seconds - (time.monotonic() - started))
         related = media.enrich_messages(
-            ([quoted] if quoted else []) + context,
+            [message for group in groups for message in group],
             default_chat=chat, language=language, model=model,
-            budget_seconds=budget_seconds,
+            budget_seconds=remaining,
         )
+        cuts = [0]
+        for group in groups:
+            cuts.append(cuts[-1] + len(group))
         quoted_full = related[0] if quoted else None
-        context_full = related[1:] if quoted else related
+        before_full, after_full, near_full = (related[cuts[i]:cuts[i + 1]] for i in (1, 2, 3))
         entry: dict[str, Any] = {
             "chat": chat,
             "trigger": trigger,
             "instruction": instruction_of(str(trigger.get("content") or ""), keyword),
             "quoted": quoted_full,
             "quoted_missing": bool(reply.get("server_id")) and quoted is None,
-            "context": context_full,
+            "context": before_full,
+            "after": after_full,
+            "segment": _segment(
+                trigger, before_full, after_full, around["more_before"], around["more_after"], gap_minutes,
+            ),
         }
+        if near_full:
+            entry["quoted_context"] = near_full
         if output_dir is not None:
             directory = output_dir / _folder_name(trigger, chat)
             directory.mkdir(parents=True, exist_ok=True)
@@ -208,10 +296,12 @@ def collect(
                 base_type, _ = split_type(message.get("local_type"))
                 if base_type not in MEDIA_BASE_TYPES or (base_type == 49 and "file" not in message):
                     continue
-                exports[_key(message, username)] = media.export_message(chat, message, directory)
+                key = _key(message, username)
+                if key not in exports:
+                    exports[key] = media.export_message(chat, message, directory)
             note = _write_note(
                 directory, keyword, chat, trigger, entry["instruction"],
-                quoted_full, context_full, exports,
+                quoted_full, before_full, after_full, near_full, entry["segment"], exports,
             )
             entry["note"] = str(note)
             entry["folder"] = str(directory)

@@ -10,6 +10,8 @@
 
 请让 Agent 先读 [INSTALL.md：安装、验证与排障](INSTALL.md)。它可以从全新克隆开始，生成适合当前电脑的配置，并自动验证 MCP 握手。Claude Code、Codex 以及支持 stdio 的客户端均可接入。
 
+**v0.6.1：`wechat_collect` 不再只带触发消息前 5 条，而是按对话间隔取出它所在的整段讨论，归档笔记增加「整理」一节。** 见[用触发词收集和归档](#用触发词收集和归档)。
+
 **v0.6.0：读取前自动同步快照；返回结果限制长度并可分页；搜索先在存储层预筛；通讯录里没有的会话也能读；新增按触发词收集归档的 `wechat_collect` 和导出图片、语音、视频、文件的 `wechat_export_media`；MCP SDK 升到 2.x，支持 `server/discover` 握手。** 见下文[自动同步与结果长度](#自动同步与结果长度)和[用触发词收集和归档](#用触发词收集和归档)。
 
 v0.5.0 起默认轻量安装，未变化文件直接跳过，中断可续，每次同步返回耗时和处理量。第一次大数据库仍需解密；之后按文件增量。微信可以保持运行：带 WAL 的库会和 WAL 一起复制到临时副本，回放已提交的写入后再解密，源文件只读。详见 [性能说明与可复现测试](PERFORMANCE.md)。
@@ -239,14 +241,22 @@ MCP 客户端会截掉过长的工具结果。这里的结果默认不超过约 
 
 ## 用触发词收集和归档
 
-在任意聊天里写一句带触发词的话，Agent 就能把它和它指向的内容取出来。触发词默认是 `@bot`，可以换成任何词（参数 `keyword` 或环境变量 `WECHAT_COLLECT_KEYWORD`）。两种写法：
+在任意聊天里写一句带触发词的话，Agent 就能把它和它所在的那段讨论取出来。触发词是对一段讨论下的指令，要整理的是这段讨论，不是触发消息本身。触发词默认是 `@bot`，可以换成任何词（参数 `keyword` 或环境变量 `WECHAT_COLLECT_KEYWORD`）。两种写法：
 
-- 单独一句：`@bot 记一下，周五前给客户报价`。
+- 讨论到一半或结束时说一句：`@bot 把刚才关于预算的讨论整理一下`。
 - 引用某条消息再回复：`@bot 归档`。被引用的那条消息会按 `server_id` 找回原文和附件。
 
-`wechat_collect` 对每条触发消息返回指令文字、被引用的消息、前后若干条上下文（`context_before` 默认 5，`context_after` 默认 0），其中的图片带 OCR 文字和本机路径，语音带转写，视频和文件带本机路径。
+`wechat_collect` 对每条触发消息返回：
 
-传 `output_dir` 时，每条触发消息建一个文件夹，里面是 `note.md`（带 frontmatter 的 Markdown，附件用相对链接）和取出来的原件：图片为 jpg/png，语音为 wav，视频和文件原样复制。`output_dir` 可以直接指向 Obsidian 库里的文件夹。
+- `instruction`：去掉触发词后的指令文字。
+- `quoted`：被引用的那条消息。
+- `context` 和 `after`：触发消息之前和之后的讨论，从旧到新。
+- `segment`：这段讨论的起止时间、条数、参与者，以及 `more_before`、`more_after`。
+- `quoted_context`：被引用的消息不在这段讨论里时，它前后的几条。
+
+讨论按间隔切段：相邻两条消息相隔超过 `gap_minutes`（默认 20 分钟）就算上一段结束，往前最多 `context_before` 条（默认 60），往后最多 `context_after` 条（默认 20）。`gap_minutes=0` 时不切段，直接取固定条数。热闹的群里一段讨论常常超过上限，这时 `segment.more_before` 为 true，`segment.read_earlier_with` 给出接着往前读的 `wechat_read_chat` 参数。单条触发消息连同讨论超过结果长度上限时，先去掉最靠后的消息，再去掉最早的，并在 `segment` 里标出 `trimmed_to_fit`。其中的图片带 OCR 文字和本机路径，语音带转写，视频和文件带本机路径。
+
+传 `output_dir` 时，每条触发消息建一个文件夹，里面是 `note.md` 和取出来的原件：图片为 jpg/png，语音为 wav，视频和文件原样复制。`output_dir` 可以直接指向 Obsidian 库里的文件夹。`note.md` 的结构是 frontmatter（聊天、时间、讨论起止、参与者）、指令、「整理」一节、被引用的消息、完整对话（附件用相对链接，触发消息处有标记）。「整理」一节留给 Agent 按指令写结论、分歧和待办；同一条触发消息再收集一次时，已经写好的整理会保留，对话和附件按最新快照重写。
 
 `only_new=true` 只返回还没收集过的触发消息，并把这次返回的记为已收集，适合定时跑；`mark=false` 只看不记。`mine_only=true` 只要账号本人发的。记录保存在本机 `wechat-local-vault/collect-state.json`。这个工具只读微信数据，不会向任何聊天发送消息，所以触发词不需要对应一个真实的群成员。
 
@@ -265,7 +275,7 @@ MCP 客户端会截掉过长的工具结果。这里的结果默认不超过约 
 - `wechat_view_images`：解码指定聊天的图片附件，直接以图片内容返回给模型查看，可按时间段和发送者筛选。
 - `wechat_export_images`：把指定聊天的图片解码后导出到一个文件夹（如 Obsidian 附件目录）。
 - `wechat_export_media`：把指定聊天的图片、语音（转成 wav）、视频和文件导出到一个文件夹，可按类型、时间段和发送者筛选。
-- `wechat_collect`：找出带触发词（默认 `@bot`）的消息，连同被引用的消息、上下文和附件一起返回，可选归档为 Markdown 笔记加原件。
+- `wechat_collect`：找出带触发词（默认 `@bot`）的消息，连同它所在的整段讨论、被引用的消息和附件一起返回，可选归档为 Markdown 笔记加原件。
 - `wechat_ui_diagnose`：诊断屏幕录制/OCR 只读兜底。
 - `wechat_list_recent_chats`：数据库快照不可用时读取当前窗口可见会话。
 - `wechat_read_chat_ui`：数据库快照不可用时用本机 OCR 读取聊天。
